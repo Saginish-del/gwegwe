@@ -72,9 +72,11 @@ func extractSessionHintFromGemini(method, path string, headers http.Header, body
 			foundUser = true
 			continue
 		}
-		if foundUser && firstModelText == "" && role == "model" && text != "" {
-			firstModelText = text
-			break
+		if foundUser && firstModelText == "" && role == "model" {
+			if fp := geminiModelTurnFingerprint(c.Parts); fp != "" {
+				firstModelText = fp
+				break
+			}
 		}
 	}
 
@@ -114,8 +116,10 @@ func extractSessionHintFromOpenAI(headers http.Header, req openAIChatRequest) po
 				sysBuilder.WriteString(text)
 			}
 		case "assistant":
-			if foundUser && firstModelText == "" && text != "" {
-				firstModelText = text
+			if foundUser && firstModelText == "" {
+				if fp := openAIAssistantTurnFingerprint(msg); fp != "" {
+					firstModelText = fp
+				}
 			}
 		default:
 			if !foundUser {
@@ -146,6 +150,53 @@ func joinGeminiPartsText(parts []geminiPart) string {
 		if p.Text != "" {
 			sb.WriteString(p.Text)
 		}
+	}
+	return sb.String()
+}
+
+func geminiModelTurnFingerprint(parts []geminiPart) string {
+	if len(parts) == 0 {
+		return ""
+	}
+	var sb strings.Builder
+	for _, p := range parts {
+		if p.Thought {
+			continue
+		}
+		if p.Text != "" {
+			sb.WriteString(p.Text)
+		}
+		if p.FunctionCall != nil && p.FunctionCall.Name != "" {
+			sb.WriteString("\x00fc:")
+			sb.WriteString(p.FunctionCall.Name)
+			sb.WriteByte('(')
+			if len(p.FunctionCall.Args) > 0 {
+				if b, err := json.Marshal(p.FunctionCall.Args); err == nil {
+					sb.Write(b)
+				}
+			} else {
+				sb.WriteString("{}")
+			}
+			sb.WriteByte(')')
+		}
+	}
+	return sb.String()
+}
+
+func openAIAssistantTurnFingerprint(msg openAIMessage) string {
+	var sb strings.Builder
+	if text := joinGeminiPartsText(parseOpenAIContent(msg.Content)); text != "" {
+		sb.WriteString(text)
+	}
+	for _, tc := range msg.ToolCalls {
+		if tc.Function.Name == "" && tc.Function.Arguments == "" {
+			continue
+		}
+		sb.WriteString("\x00fc:")
+		sb.WriteString(tc.Function.Name)
+		sb.WriteByte('(')
+		sb.WriteString(strings.TrimSpace(tc.Function.Arguments))
+		sb.WriteByte(')')
 	}
 	return sb.String()
 }

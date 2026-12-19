@@ -2,10 +2,12 @@ package pool
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
 	"net/http"
+	"net/url"
 	"os"
 	"strings"
 	"sync"
@@ -19,9 +21,11 @@ var (
 )
 
 const (
-	RPMCooldownDuration     = 65 * time.Second
+	RPMCooldownDuration     = 50 * time.Second
 	NetworkCooldownDuration = 15 * time.Second
 	MicroCooldownDuration   = 1250 * time.Millisecond
+	minRetryCooldown        = 5 * time.Second
+	maxRetryCooldown        = 5 * time.Minute
 )
 
 // Slot represents a single Gemini API key deterministically bound to a proxy.
@@ -218,18 +222,10 @@ func buildSlots(keys, proxies []string) ([]*Slot, error) {
 	clientsByProxy := make(map[string]*http.Client)
 	orchClientsByProxy := make(map[string]*http.Client)
 
-	directClient, err := NewHTTPClient("")
-	if err != nil {
-		return nil, err
-	}
-	directOrchClient, err := NewOrchestratorHTTPClient("")
-	if err != nil {
-		return nil, err
-	}
-	clientsByProxy[""] = directClient
-	orchClientsByProxy[""] = directOrchClient
-
 	for _, proxyAddr := range proxies {
+		if proxyAddr == "" {
+			continue
+		}
 		if _, exists := clientsByProxy[proxyAddr]; exists {
 			continue
 		}
@@ -252,12 +248,27 @@ func buildSlots(keys, proxies []string) ([]*Slot, error) {
 			// Sticky IP: deterministic binding of key index to proxy index.
 			proxyAddr = proxies[i%len(proxies)]
 		}
+		var c, oc *http.Client
+		if proxyAddr == "" {
+			var err error
+			c, err = NewHTTPClient("")
+			if err != nil {
+				return nil, err
+			}
+			oc, err = NewOrchestratorHTTPClient("")
+			if err != nil {
+				return nil, err
+			}
+		} else {
+			c = clientsByProxy[proxyAddr]
+			oc = orchClientsByProxy[proxyAddr]
+		}
 		slots = append(slots, &Slot{
 			Index:              i,
 			Key:                key,
 			Proxy:              proxyAddr,
-			Client:             clientsByProxy[proxyAddr],
-			OrchestratorClient: orchClientsByProxy[proxyAddr],
+			Client:             c,
+			OrchestratorClient: oc,
 		})
 	}
 	return slots, nil
@@ -474,11 +485,14 @@ func (p *Pool) ReserveSpecificSlot(slotIndex int, agentID string) (*Slot, bool) 
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
+	now := time.Now()
+	p.cleanupExpiredSessionsLocked(now)
+
 	if slotIndex < 0 || slotIndex >= len(p.slots) {
 		return nil, false
 	}
 	slot := p.slots[slotIndex]
-	if slot.Dead || slot.InUse || slot.ReservedBy != "" || time.Now().Before(slot.CooldownUntil) {
+	if slot.Dead || slot.InUse || slot.ReservedBy != "" || slot.LeaseSessionID != "" || now.Before(p.slotCooldownUntilLocked(slot)) {
 		return nil, false
 	}
 	if slot.DailyBlocked {
@@ -584,7 +598,7 @@ func NextDailyResetUTC(now time.Time) time.Time {
 
 // Handle429 puts a slot into smart cooldown based on the HTTP 429 response body.
 // If the body contains "PerDay" or "free_tier_requests", the key is frozen until 08:05 UTC.
-// Otherwise, it is cooled down for 50 seconds (RPM/TPM limit).
+// Otherwise, it uses Google's error.details[].retryDelay (clamped to 5s-5m) or falls back to RPMCooldownDuration.
 func (p *Pool) Handle429(slot *Slot, body []byte) {
 	bodyStr := string(body)
 	now := time.Now()
@@ -601,12 +615,47 @@ func (p *Pool) Handle429(slot *Slot, body []byte) {
 		p.detachSlotLeaseLocked(slot, "429 daily quota")
 	} else {
 		slot.DailyBlocked = false
-		until := now.Add(50 * time.Second)
+		delay := RPMCooldownDuration
+		if parsed, ok := parseRetryDelay(body); ok {
+			delay = parsed
+		}
+		until := now.Add(delay)
 		slot.ErrorCooldownUntil = until
 		slot.CooldownUntil = until
-		slot.LastError = "429 RPM/TPM rate limit (cooldown 50s)"
+		slot.LastError = fmt.Sprintf("429 RPM/TPM rate limit (cooldown %s)", delay)
 		p.detachSlotLeaseLocked(slot, "429 rate limit")
 	}
+}
+
+func parseRetryDelay(body []byte) (time.Duration, bool) {
+	var payload struct {
+		Error struct {
+			Details []struct {
+				RetryDelay string `json:"retryDelay"`
+			} `json:"details"`
+		} `json:"error"`
+	}
+	if err := json.Unmarshal(body, &payload); err != nil {
+		return 0, false
+	}
+	for _, d := range payload.Error.Details {
+		raw := strings.TrimSpace(d.RetryDelay)
+		if raw == "" {
+			continue
+		}
+		dur, err := time.ParseDuration(raw)
+		if err != nil || dur <= 0 {
+			continue
+		}
+		if dur < minRetryCooldown {
+			dur = minRetryCooldown
+		}
+		if dur > maxRetryCooldown {
+			dur = maxRetryCooldown
+		}
+		return dur, true
+	}
+	return 0, false
 }
 
 // MarkShortCooldown puts a slot into a brief cooldown (e.g. 7s) on 503 / 423 errors.
@@ -641,6 +690,20 @@ func (p *Pool) MarkNetworkError(slot *Slot, err error) {
 		slot.LastError = err.Error()
 	}
 	p.detachSlotLeaseLocked(slot, "network error")
+}
+
+// MarkSuccess clears LastError for a slot after a successful request without
+// modifying other fields (or touching a slot already marked dead).
+func (p *Pool) MarkSuccess(slot *Slot) {
+	if slot == nil {
+		return
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if slot.Dead {
+		return
+	}
+	slot.LastError = ""
 }
 
 // MarkAlive resets error/cooldown/dead flags for a slot.
@@ -747,7 +810,7 @@ func (p *Pool) Stats() Stats {
 		st.Slots = append(st.Slots, SlotStatus{
 			Index:             s.Index,
 			MaskedKey:         maskKey(s.Key),
-			Proxy:             s.Proxy,
+			Proxy:             MaskProxy(s.Proxy),
 			Status:            status,
 			InUse:             s.InUse,
 			ReservedBy:        s.ReservedBy,
@@ -761,6 +824,46 @@ func (p *Pool) Stats() Stats {
 	}
 
 	return st
+}
+
+// MaskProxy masks user/password credentials in a proxy URL, preserving scheme and host:port.
+func MaskProxy(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return ""
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		return "***"
+	}
+	if u.User == nil {
+		return raw
+	}
+	_, hasPass := u.User.Password()
+	creds := "***"
+	if hasPass {
+		creds = "***:***"
+	}
+	var b strings.Builder
+	if u.Scheme != "" {
+		b.WriteString(u.Scheme)
+		b.WriteString("://")
+	}
+	b.WriteString(creds)
+	b.WriteByte('@')
+	b.WriteString(u.Host)
+	if path := u.EscapedPath(); path != "" {
+		b.WriteString(path)
+	}
+	if u.RawQuery != "" {
+		b.WriteByte('?')
+		b.WriteString(u.RawQuery)
+	}
+	if u.Fragment != "" {
+		b.WriteByte('#')
+		b.WriteString(u.Fragment)
+	}
+	return b.String()
 }
 
 // MaskKey returns a masked representation of an API key safe for logs and JSON responses.

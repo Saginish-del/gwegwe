@@ -78,6 +78,64 @@ func TestExtractSessionHint(t *testing.T) {
 			t.Errorf("unexpected OpenAI hint: %+v", hint)
 		}
 	})
+
+	t.Run("gemini functionCall-only model turn gives stable Turn2Hash ignoring thought", func(t *testing.T) {
+		bodyWithoutThought := []byte(`{
+			"contents": [
+				{"role": "user", "parts": [{"text": "Read main.go"}]},
+				{"role": "model", "parts": [{"functionCall": {"name": "read_file", "args": {"path": "main.go", "line": 1}}}]}
+			]
+		}`)
+		bodyWithThought := []byte(`{
+			"contents": [
+				{"role": "user", "parts": [{"text": "Read main.go"}]},
+				{"role": "model", "parts": [
+					{"text": "Let me think about reading the file", "thought": true},
+					{"functionCall": {"name": "read_file", "args": {"line": 1, "path": "main.go"}}}
+				]}
+			]
+		}`)
+		h1 := extractSessionHintFromGemini(http.MethodPost, "/v1beta/models/gemini-3.6-flash:streamGenerateContent", make(http.Header), bodyWithoutThought)
+		h2 := extractSessionHintFromGemini(http.MethodPost, "/v1beta/models/gemini-3.6-flash:streamGenerateContent", make(http.Header), bodyWithThought)
+		if h1.Turn2Hash == "" {
+			t.Fatalf("expected non-empty Turn2Hash for functionCall-only model turn, got %+v", h1)
+		}
+		if h1.Turn2Hash != h2.Turn2Hash {
+			t.Fatalf("expected thought part and key order not to change Turn2Hash: %q vs %q", h1.Turn2Hash, h2.Turn2Hash)
+		}
+	})
+
+	t.Run("openai tool_calls-only assistant turn gives stable Turn2Hash", func(t *testing.T) {
+		req := openAIChatRequest{
+			Model: "gemini-3.6-flash",
+			Messages: []openAIMessage{
+				{Role: "user", Content: json.RawMessage(`"Check status"`)},
+				{
+					Role:    "assistant",
+					Content: json.RawMessage(`null`),
+					ToolCalls: []openAIToolCall{
+						{
+							ID:   "call_1",
+							Type: "function",
+							Function: openAIToolCallFunction{
+								Name:      "run_command",
+								Arguments: `{"cmd":"git status"}`,
+							},
+						},
+					},
+				},
+			},
+		}
+		h1 := extractSessionHintFromOpenAI(make(http.Header), req)
+		req.Messages[1].Content = json.RawMessage(`""`)
+		h2 := extractSessionHintFromOpenAI(make(http.Header), req)
+		if h1.Turn2Hash == "" {
+			t.Fatalf("expected non-empty Turn2Hash for tool_calls-only assistant turn, got %+v", h1)
+		}
+		if h1.Turn2Hash != h2.Turn2Hash {
+			t.Fatalf("expected stable Turn2Hash for null vs empty content: %q vs %q", h1.Turn2Hash, h2.Turn2Hash)
+		}
+	})
 }
 
 func TestE2ESessionLeaseAnd429Migration(t *testing.T) {

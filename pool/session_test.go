@@ -310,3 +310,58 @@ func TestSessionConcurrentRace(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+func TestSessionEmptyTurn2HashContinuationAndFreshTurn1(t *testing.T) {
+	p := newSessionTestPool(t, []string{"key-0-000000001", "key-1-000000002", "key-2-000000003"})
+
+	// Conversation progresses 1 -> 3 -> 5 -> 7 with empty Turn2Hash.
+	clearCooldown := func(idx int) {
+		p.mu.Lock()
+		p.slots[idx].MicroCooldownUntil = time.Time{}
+		p.slots[idx].CooldownUntil = time.Time{}
+		p.mu.Unlock()
+	}
+
+	var firstIdx int
+	for i, mc := range []int{1, 3, 5, 7} {
+		s, rel, err := p.AcquireSlotForSession(context.Background(), SessionHint{
+			Turn1Hash:  "empty-t2-hash",
+			Turn2Hash:  "",
+			MsgCount:   mc,
+			Label:      "continuation",
+			PinAllowed: true,
+		}, nil)
+		if err != nil {
+			t.Fatalf("acquire MsgCount=%d: %v", mc, err)
+		}
+		rel()
+		clearCooldown(s.Index)
+		if i == 0 {
+			firstIdx = s.Index
+		} else if s.Index != firstIdx {
+			t.Fatalf("expected MsgCount=%d to stay on slot #%d, got #%d", mc, firstIdx, s.Index)
+		}
+	}
+
+	// Expire the retry window on the existing lease (LastMsgCount=7 > 1).
+	p.mu.Lock()
+	sid := p.slots[firstIdx].LeaseSessionID
+	p.sessions[sid].LastUsed = time.Now().Add(-sameTurnRetryWindow - time.Second)
+	p.mu.Unlock()
+
+	// A new conversation with MsgCount == 1 must NOT stick to the old lease with LastMsgCount > 1.
+	freshSlot, relFresh, err := p.AcquireSlotForSession(context.Background(), SessionHint{
+		Turn1Hash:  "empty-t2-hash",
+		Turn2Hash:  "",
+		MsgCount:   1,
+		Label:      "new chat",
+		PinAllowed: true,
+	}, nil)
+	if err != nil {
+		t.Fatalf("acquire fresh MsgCount=1: %v", err)
+	}
+	relFresh()
+	if freshSlot.Index == firstIdx {
+		t.Fatalf("expected fresh MsgCount=1 after window to get a different slot from #%d", firstIdx)
+	}
+}

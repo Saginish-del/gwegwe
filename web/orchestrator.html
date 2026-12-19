@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>gemini-router — Окестр агентов</title>
+  <title>gemini-router — Оркестратор агентов</title>
   <style>
     :root {
       --bg: #0d1117;
@@ -601,10 +601,10 @@
         return;
       }
       elRunsList.innerHTML = runsList.map(r => `
-        <div class="run-item ${r.id === currentRunID ? 'active' : ''}" onclick="selectRun('${r.id}')">
+        <div class="run-item ${r.id === currentRunID ? 'active' : ''}" data-run-id="${escapeHtml(r.id)}">
           <div class="run-item-header">
             <span class="run-item-title" title="${escapeHtml(r.title)}">${escapeHtml(r.title)}</span>
-            <span class="badge ${r.status}">${r.status}</span>
+            <span class="badge ${escapeHtml(r.status)}">${escapeHtml(r.status)}</span>
           </div>
           <div class="run-item-time">Агентов: ${r.done_agents}/${r.total_agents} · ${formatTime(r.created_at)}</div>
         </div>
@@ -653,29 +653,29 @@
         const isActive = ag.status === 'running' || ag.status === 'queued' || ag.status === 'waiting_key';
 
         return `
-          <div class="agent-card" id="agent-card-${ag.id}">
+          <div class="agent-card" id="agent-card-${escapeHtml(ag.id)}">
             <div class="agent-header">
               <div class="agent-title">
                 <span>${escapeHtml(ag.role || ag.id)}</span>
-                <span class="badge ${ag.status}">${ag.status}</span>
+                <span class="badge ${escapeHtml(ag.status)}">${escapeHtml(ag.status)}</span>
               </div>
               <div class="actions" style="gap: 4px;">
-                ${isActive ? `<button class="danger" style="padding: 2px 6px; font-size: 10px;" onclick="cancelAgent('${ag.id}')">Стоп</button>` : ''}
-                <button style="padding: 2px 6px; font-size: 10px;" onclick="retryAgentModal('${ag.id}', '${ag.model}')">Retry</button>
-                <button style="padding: 2px 6px; font-size: 10px;" onclick="copyAgentOutput('${ag.id}')">Copy</button>
+                ${isActive ? `<button class="danger" style="padding: 2px 6px; font-size: 10px;" data-action="cancel-agent" data-agent-id="${escapeHtml(ag.id)}">Стоп</button>` : ''}
+                <button style="padding: 2px 6px; font-size: 10px;" data-action="retry-agent" data-agent-id="${escapeHtml(ag.id)}" data-agent-model="${escapeHtml(ag.model || '')}">Retry</button>
+                <button style="padding: 2px 6px; font-size: 10px;" data-action="copy-agent" data-agent-id="${escapeHtml(ag.id)}">Copy</button>
               </div>
             </div>
             <div class="agent-meta">
-              🤖 ${escapeHtml(ag.model)} · 🔑 ${slotDesc}${proxyDesc}${durDesc}${attemptsDesc}
+              🤖 ${escapeHtml(ag.model)} · 🔑 ${escapeHtml(slotDesc)}${escapeHtml(proxyDesc)}${durDesc}${attemptsDesc}
             </div>
             <div style="font-size: 11px; color: var(--muted); background: var(--panel); padding: 5px 8px; border-radius: 4px;">
               <b>Промпт:</b> ${escapeHtml(ag.prompt)}
             </div>
             ${ag.error ? `<div class="agent-error">Ошибка: ${escapeHtml(ag.error)}</div>` : ''}
-            <div class="agent-output" id="agent-output-${ag.id}">${escapeHtml(ag.output || '')}</div>
+            <div class="agent-output" id="agent-output-${escapeHtml(ag.id)}">${escapeHtml(ag.output || '')}</div>
             <div class="follow-up-box">
-              <input type="text" id="follow-input-${ag.id}" placeholder="Follow-up уточнение агенту..." onkeydown="if(event.key==='Enter') sendFollowUp('${ag.id}')" />
-              <button class="primary" style="padding: 4px 8px; font-size: 11px;" onclick="sendFollowUp('${ag.id}')">Отправить</button>
+              <input type="text" id="follow-input-${escapeHtml(ag.id)}" data-agent-id="${escapeHtml(ag.id)}" placeholder="Follow-up уточнение агенту..." />
+              <button class="primary" style="padding: 4px 8px; font-size: 11px;" data-action="followup-agent" data-agent-id="${escapeHtml(ag.id)}">Отправить</button>
             </div>
           </div>
         `;
@@ -724,7 +724,7 @@
         showToast('Ошибка сети: ' + e.message, 'err');
       } finally {
         btn.disabled = false;
-        btn.textContent = 'Запуск параллельно';
+        btn.textContent = 'Запустить параллельно';
       }
     }
 
@@ -836,19 +836,22 @@
       const handleEvent = (e) => {
         try {
           const ev = JSON.parse(e.data);
-          fetchModels();
-          loadRuns();
-
-          if (ev.run_id && ev.run_id === currentRunID) {
-            if (ev.type === 'agent_chunk') {
+          if (ev.type === 'agent_chunk') {
+            if (ev.run_id && ev.run_id === currentRunID) {
               const outEl = document.getElementById(`agent-output-${ev.agent_id}`);
               if (outEl) {
                 outEl.textContent += (ev.chunk || '');
                 outEl.scrollTop = outEl.scrollHeight;
               }
-            } else {
-              fetchRunDetails(currentRunID, false);
             }
+            return;
+          }
+
+          fetchModels();
+          loadRuns();
+
+          if (ev.run_id && ev.run_id === currentRunID) {
+            fetchRunDetails(currentRunID, false);
           }
         } catch (_) {}
       };
@@ -872,6 +875,37 @@
                 .replace(/"/g, '&quot;')
                 .replace(/'/g, '&#039;');
     }
+
+    // Event delegation for dynamically rendered lists
+    elRunsList.addEventListener('click', (e) => {
+      const item = e.target.closest('.run-item[data-run-id]');
+      if (!item) return;
+      selectRun(item.dataset.runId);
+    });
+
+    elAgentsGrid.addEventListener('click', (e) => {
+      const btn = e.target.closest('button[data-action]');
+      if (!btn) return;
+      const action = btn.dataset.action;
+      const agentId = btn.dataset.agentId;
+      if (!agentId) return;
+      if (action === 'cancel-agent') {
+        cancelAgent(agentId);
+      } else if (action === 'retry-agent') {
+        retryAgentModal(agentId, btn.dataset.agentModel || '');
+      } else if (action === 'copy-agent') {
+        copyAgentOutput(agentId);
+      } else if (action === 'followup-agent') {
+        sendFollowUp(agentId);
+      }
+    });
+
+    elAgentsGrid.addEventListener('keydown', (e) => {
+      if (e.key !== 'Enter') return;
+      const input = e.target.closest('input[data-agent-id]');
+      if (!input) return;
+      sendFollowUp(input.dataset.agentId);
+    });
 
     // Init
     fetchModels();

@@ -2,6 +2,7 @@ package proxy
 
 import (
 	"bytes"
+	"errors"
 	"io"
 	"net/http"
 	"strings"
@@ -9,14 +10,22 @@ import (
 	"gemini-router/pool"
 )
 
+const maxRequestBodyBytes = 32 << 20 // 32 MiB
+
 // ServeNative handles /v1beta/* requests for Zed and official Google Gemini SDKs.
 func (h *Handler) ServeNative(w http.ResponseWriter, r *http.Request) {
 	var bodyBytes []byte
 	if r.Body != nil {
 		var err error
+		r.Body = http.MaxBytesReader(w, r.Body, maxRequestBodyBytes)
 		bodyBytes, err = io.ReadAll(r.Body)
 		r.Body.Close()
 		if err != nil {
+			var maxBytesErr *http.MaxBytesError
+			if errors.As(err, &maxBytesErr) {
+				writeJSONError(w, http.StatusRequestEntityTooLarge, "request body exceeds 32 MiB limit")
+				return
+			}
 			writeJSONError(w, http.StatusBadRequest, "failed to read request body: "+err.Error())
 			return
 		}

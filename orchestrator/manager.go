@@ -10,6 +10,8 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"net/url"
+	"regexp"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -26,6 +28,8 @@ const (
 	defaultWaitTimeout   = 180 * time.Second
 	modelsCacheTTL       = 5 * time.Minute
 )
+
+var validModelRe = regexp.MustCompile(`^[a-zA-Z0-9._-]+$`)
 
 var (
 	ErrRunNotFound   = errors.New("run not found")
@@ -68,8 +72,9 @@ type agentState struct {
 	startedAt  *time.Time
 	finishedAt *time.Time
 
-	cancel context.CancelFunc
-	doneCh chan struct{}
+	cancel          context.CancelFunc
+	cancelRequested bool
+	doneCh          chan struct{}
 }
 
 type runState struct {
@@ -82,8 +87,9 @@ type runState struct {
 	agentByID  map[string]*agentState
 
 	ctx    context.Context
-	cancel context.CancelFunc
-	doneCh chan struct{}
+	cancel          context.CancelFunc
+	cancelRequested bool
+	doneCh          chan struct{}
 }
 
 // Manager orchestrates parallel Gemini agents with exclusive key reservations and SSE events.
@@ -354,6 +360,9 @@ func expandAgentSpecs(req CreateRunRequest) ([]AgentSpec, error) {
 			if model == "" {
 				model = defaultModel
 			}
+			if !validModelRe.MatchString(model) {
+				return nil, fmt.Errorf("%w: invalid model name %q", ErrInvalidInput, model)
+			}
 			sys := strings.TrimSpace(a.System)
 			if sys == "" {
 				sys = strings.TrimSpace(req.System)
@@ -421,6 +430,9 @@ func expandAgentSpecs(req CreateRunRequest) ([]AgentSpec, error) {
 		}
 		if model == "" {
 			model = defaultModel
+		}
+		if !validModelRe.MatchString(model) {
+			return nil, fmt.Errorf("%w: invalid model name %q", ErrInvalidInput, model)
 		}
 
 		id := fmt.Sprintf("agent-%d", i+1)
@@ -558,6 +570,8 @@ func (m *Manager) SendMessage(ctx context.Context, runID, agentID string, req Fo
 	ag.errMsg = ""
 	ag.status = AgentQueued
 	ag.finishedAt = nil
+	ag.cancel = nil
+	ag.cancelRequested = false
 	ag.doneCh = make(chan struct{})
 
 	r.status = RunRunning
@@ -597,12 +611,21 @@ func (m *Manager) RetryAgent(ctx context.Context, runID, agentID string, req Ret
 	}
 
 	if newModel := strings.TrimPrefix(strings.TrimSpace(req.Model), "models/"); newModel != "" {
+		if !validModelRe.MatchString(newModel) {
+			m.mu.Unlock()
+			return AgentSnapshot{}, fmt.Errorf("%w: invalid model name %q", ErrInvalidInput, newModel)
+		}
 		ag.model = newModel
+	}
+	if ag.status == AgentDone && len(ag.history) > 0 && ag.history[len(ag.history)-1].Role == "model" {
+		ag.history = ag.history[:len(ag.history)-1]
 	}
 	ag.output.Reset()
 	ag.errMsg = ""
 	ag.status = AgentQueued
 	ag.finishedAt = nil
+	ag.cancel = nil
+	ag.cancelRequested = false
 	ag.doneCh = make(chan struct{})
 
 	r.status = RunRunning
@@ -632,6 +655,7 @@ func (m *Manager) CancelAgent(runID, agentID string) (AgentSnapshot, error) {
 		m.mu.Unlock()
 		return AgentSnapshot{}, ErrAgentNotFound
 	}
+	ag.cancelRequested = true
 	if ag.cancel != nil {
 		ag.cancel()
 	}
@@ -689,6 +713,9 @@ func (m *Manager) runAgent(r *runState, ag *agentState, preferredSlot int) {
 	m.mu.Lock()
 	agCtx, agCancel := context.WithCancel(r.ctx)
 	ag.cancel = agCancel
+	if ag.cancelRequested {
+		agCancel()
+	}
 	now := time.Now().UTC()
 	if ag.startedAt == nil {
 		ag.startedAt = &now
@@ -844,7 +871,10 @@ func (m *Manager) executeTurn(ctx context.Context, runID string, ag *agentState,
 		return "", false, 0, "marshal request: " + err.Error()
 	}
 
-	endpoint := fmt.Sprintf("%s/v1beta/models/%s:streamGenerateContent?alt=sse", m.getBaseURL(), model)
+	if !validModelRe.MatchString(model) {
+		return "", false, 0, "invalid model name"
+	}
+	endpoint := fmt.Sprintf("%s/v1beta/models/%s:streamGenerateContent?alt=sse", m.getBaseURL(), url.PathEscape(model))
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(bodyBytes))
 	if err != nil {
 		return "", false, 0, "build request: " + err.Error()
@@ -1000,7 +1030,7 @@ func (m *Manager) setAgentWaitingKey(r *runState, ag *agentState, attempt int) {
 func (m *Manager) setAgentRunning(r *runState, ag *agentState, slot *pool.Slot, attempt int) {
 	masked := pool.MaskKey(slot.Key)
 	slotIdx := slot.Index
-	prx := slot.Proxy
+	prx := pool.MaskProxy(slot.Proxy)
 
 	m.mu.Lock()
 	ag.status = AgentRunning

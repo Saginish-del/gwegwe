@@ -8,8 +8,8 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"math/rand/v2"
 	"net/http"
-	"net/url"
 	"strings"
 	"time"
 
@@ -29,22 +29,54 @@ func NewHandler(p *pool.Pool) *Handler {
 }
 
 func replaceModel(s string) string {
-	switch {
-	case strings.Contains(s, "gemini-helium"):
-		return strings.ReplaceAll(s, "gemini-helium", "gemini-4-hydrogen")
-	case strings.Contains(s, "gemini-4-hydrogen"):
-		return strings.ReplaceAll(s, "gemini-4-hydrogen", "gemini-3.6-flash")
-	case strings.Contains(s, "gemini-3.8-flash"):
-		return strings.ReplaceAll(s, "gemini-3.8-flash", "gemini-3.6-flash")
-	case strings.Contains(s, "gemini-3.6-flash"):
-		return strings.ReplaceAll(s, "gemini-3.6-flash", "gemini-3.5-flash-lite")
-	case strings.Contains(s, "gemini-3-flash-preview"):
-		return strings.ReplaceAll(s, "gemini-3-flash-preview", "gemini-3.5-flash-lite")
-	case strings.Contains(s, "gemini-3.5-flash-lite"):
-		return strings.ReplaceAll(s, "gemini-3.5-flash-lite", "gemini-3.1-flash-lite")
+	switch s {
+	case "gemini-helium":
+		return "gemini-4-hydrogen"
+	case "gemini-4-hydrogen":
+		return "gemini-3.6-flash"
+	case "gemini-3.8-flash":
+		return "gemini-3.6-flash"
+	case "gemini-3.6-flash":
+		return "gemini-3.5-flash-lite"
+	case "gemini-3-flash-preview":
+		return "gemini-3.5-flash-lite"
+	case "gemini-3.5-flash-lite":
+		return "gemini-3.1-flash-lite"
 	default:
 		return s
 	}
+}
+
+func replaceModelInPath(path string, steps int) string {
+	idx := strings.Index(path, "/models/")
+	if idx < 0 {
+		return path
+	}
+	prefix := path[:idx+len("/models/")]
+	rest := path[idx+len("/models/"):]
+
+	var model, suffix string
+	if colonIdx := strings.IndexByte(rest, ':'); colonIdx >= 0 {
+		model = rest[:colonIdx]
+		suffix = rest[colonIdx:]
+	} else if slashIdx := strings.IndexByte(rest, '/'); slashIdx >= 0 {
+		model = rest[:slashIdx]
+		suffix = rest[slashIdx:]
+	} else {
+		model = rest
+	}
+
+	newModel := model
+	for i := 0; i < steps; i++ {
+		newModel = replaceModel(newModel)
+	}
+	return prefix + newModel + suffix
+}
+
+func backoffWithJitter(baseSec float64) time.Duration {
+	// ±20% jitter
+	factor := 0.8 + rand.Float64()*0.4
+	return time.Duration(baseSec * factor * float64(time.Second))
 }
 
 func (h *Handler) doWithRetry(ctx context.Context, modelName string, buildReq func(slot *pool.Slot) (*http.Request, error)) (*http.Response, *pool.Slot, func(), error) {
@@ -67,12 +99,12 @@ func (h *Handler) doWithRetrySession(ctx context.Context, modelName string, hint
 
 		slot, release, err := h.Pool.AcquireSlotForSession(ctx, hint, tried)
 		if err != nil {
-			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, pool.ErrNoKeysAvailable) {
 				return nil, nil, nil, err
 			}
 			// If all keys are in cooldown or dead, wait with backoff + jitter instead of failing.
-			log.Printf("[WAIT] All keys busy/cooling down, waiting %.0fs...", backoffSec)
-			sleepDur := time.Duration(backoffSec * float64(time.Second))
+			sleepDur := backoffWithJitter(backoffSec)
+			log.Printf("[WAIT] All keys busy/cooling down, waiting %.2fs...", sleepDur.Seconds())
 			select {
 			case <-ctx.Done():
 				return nil, nil, nil, ctx.Err()
@@ -99,12 +131,12 @@ func (h *Handler) doWithRetrySession(ctx context.Context, modelName string, hint
 		}
 
 		if fallbackLevel > 0 && req.URL != nil {
-			newURLStr := req.URL.String()
-			for step := 0; step < fallbackLevel; step++ {
-				newURLStr = replaceModel(newURLStr)
-			}
-			if newURL, err := url.Parse(newURLStr); err == nil {
-				req.URL = newURL
+			newPath := replaceModelInPath(req.URL.Path, fallbackLevel)
+			if newPath != req.URL.Path {
+				u := *req.URL
+				u.Path = newPath
+				u.RawPath = ""
+				req.URL = &u
 			}
 		}
 
@@ -155,10 +187,9 @@ func (h *Handler) doWithRetrySession(ctx context.Context, modelName string, hint
 			status == http.StatusGatewayTimeout {
 			_, _ = io.ReadAll(io.LimitReader(resp.Body, 32*1024))
 			resp.Body.Close()
-			release()
 			consecutive503 = 0
 			log.Printf("[RETRY] Key #%d returned %d, switching to next key...", slot.Index, status)
-			// 502/504 get a tiny micro cooldown so we can instantly rotate to other keys without blocking
+			// 500/502/504 get a tiny micro cooldown (200ms) instead of default 1250ms release()
 			h.Pool.ReleaseSlot(slot, 200*time.Millisecond)
 			tried[slot.Index] = true
 			continue
@@ -181,6 +212,9 @@ func (h *Handler) doWithRetrySession(ctx context.Context, modelName string, hint
 		}
 
 		// Successful response (200 OK or other 2xx)
+		if status >= 200 && status < 300 {
+			h.Pool.MarkSuccess(slot)
+		}
 		return resp, slot, release, nil
 	}
 }

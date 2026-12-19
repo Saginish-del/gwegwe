@@ -4,11 +4,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"strconv"
 	"strings"
 	"time"
 )
+
+const maxJSONBodyBytes = 4 << 20 // 4 MiB
 
 // RegisterRoutes mounts the orchestrator web UI, REST API, and SSE stream on mux.
 // Uses Go 1.22 ServeMux method + path parameter patterns.
@@ -34,6 +37,7 @@ func (m *Manager) handleModels(w http.ResponseWriter, r *http.Request) {
 }
 
 func (m *Manager) handleCreateRun(w http.ResponseWriter, r *http.Request) {
+	r.Body = http.MaxBytesReader(w, r.Body, maxJSONBodyBytes)
 	var req CreateRunRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid JSON: "+err.Error())
@@ -91,6 +95,7 @@ func (m *Manager) handleCancelRun(w http.ResponseWriter, r *http.Request) {
 }
 
 func (m *Manager) handleAgentMessage(w http.ResponseWriter, r *http.Request) {
+	r.Body = http.MaxBytesReader(w, r.Body, maxJSONBodyBytes)
 	var req FollowUpRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid JSON: "+err.Error())
@@ -114,7 +119,11 @@ func (m *Manager) handleAgentMessage(w http.ResponseWriter, r *http.Request) {
 func (m *Manager) handleAgentRetry(w http.ResponseWriter, r *http.Request) {
 	var req RetryAgentRequest
 	if r.Body != nil {
-		_ = json.NewDecoder(r.Body).Decode(&req)
+		r.Body = http.MaxBytesReader(w, r.Body, maxJSONBodyBytes)
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil && !errors.Is(err, io.EOF) {
+			writeErr(w, http.StatusBadRequest, "invalid JSON: "+err.Error())
+			return
+		}
 	}
 	if parseBoolQuery(r, "wait") {
 		req.Wait = true

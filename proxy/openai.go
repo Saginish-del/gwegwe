@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -14,18 +15,55 @@ import (
 )
 
 type openAIChatRequest struct {
-	Model       string          `json:"model"`
-	Messages    []openAIMessage `json:"messages"`
-	Stream      bool            `json:"stream"`
-	Temperature *float64        `json:"temperature,omitempty"`
-	TopP        *float64        `json:"top_p,omitempty"`
-	MaxTokens   *int            `json:"max_tokens,omitempty"`
-	Stop        json.RawMessage `json:"stop,omitempty"`
+	Model          string                `json:"model"`
+	Messages       []openAIMessage       `json:"messages"`
+	Stream         bool                  `json:"stream"`
+	StreamOptions  *openAIStreamOptions  `json:"stream_options,omitempty"`
+	Temperature    *float64              `json:"temperature,omitempty"`
+	TopP           *float64              `json:"top_p,omitempty"`
+	MaxTokens      *int                  `json:"max_tokens,omitempty"`
+	Stop           json.RawMessage       `json:"stop,omitempty"`
+	Tools          []openAITool          `json:"tools,omitempty"`
+	ToolChoice     json.RawMessage       `json:"tool_choice,omitempty"`
+	ResponseFormat *openAIResponseFormat `json:"response_format,omitempty"`
+}
+
+type openAIStreamOptions struct {
+	IncludeUsage bool `json:"include_usage"`
+}
+
+type openAIResponseFormat struct {
+	Type string `json:"type"`
+}
+
+type openAITool struct {
+	Type     string             `json:"type"`
+	Function openAIToolFunction `json:"function"`
+}
+
+type openAIToolFunction struct {
+	Name        string          `json:"name"`
+	Description string          `json:"description,omitempty"`
+	Parameters  json.RawMessage `json:"parameters,omitempty"`
+}
+
+type openAIToolCall struct {
+	ID       string                 `json:"id,omitempty"`
+	Type     string                 `json:"type,omitempty"`
+	Function openAIToolCallFunction `json:"function"`
+}
+
+type openAIToolCallFunction struct {
+	Name      string `json:"name"`
+	Arguments string `json:"arguments"`
 }
 
 type openAIMessage struct {
-	Role    string          `json:"role"`
-	Content json.RawMessage `json:"content"`
+	Role       string           `json:"role"`
+	Content    json.RawMessage  `json:"content"`
+	Name       string           `json:"name,omitempty"`
+	ToolCalls  []openAIToolCall `json:"tool_calls,omitempty"`
+	ToolCallID string           `json:"tool_call_id,omitempty"`
 }
 
 type openAIContentPart struct {
@@ -37,9 +75,30 @@ type openAIContentPart struct {
 }
 
 type geminiRequest struct {
-	SystemInstruction *geminiContent   `json:"systemInstruction,omitempty"`
-	Contents          []geminiContent  `json:"contents"`
-	GenerationConfig  *geminiGenConfig `json:"generationConfig,omitempty"`
+	SystemInstruction *geminiContent    `json:"systemInstruction,omitempty"`
+	Contents          []geminiContent   `json:"contents"`
+	Tools             []geminiTool      `json:"tools,omitempty"`
+	ToolConfig        *geminiToolConfig `json:"toolConfig,omitempty"`
+	GenerationConfig  *geminiGenConfig  `json:"generationConfig,omitempty"`
+}
+
+type geminiTool struct {
+	FunctionDeclarations []geminiFunctionDeclaration `json:"functionDeclarations,omitempty"`
+}
+
+type geminiFunctionDeclaration struct {
+	Name        string          `json:"name"`
+	Description string          `json:"description,omitempty"`
+	Parameters  json.RawMessage `json:"parameters,omitempty"`
+}
+
+type geminiToolConfig struct {
+	FunctionCallingConfig *geminiFunctionCallingConfig `json:"functionCallingConfig,omitempty"`
+}
+
+type geminiFunctionCallingConfig struct {
+	Mode                 string   `json:"mode,omitempty"`
+	AllowedFunctionNames []string `json:"allowedFunctionNames,omitempty"`
 }
 
 type geminiContent struct {
@@ -48,8 +107,21 @@ type geminiContent struct {
 }
 
 type geminiPart struct {
-	Text       string            `json:"text,omitempty"`
-	InlineData *geminiInlineData `json:"inlineData,omitempty"`
+	Text             string                  `json:"text,omitempty"`
+	Thought          bool                    `json:"thought,omitempty"`
+	InlineData       *geminiInlineData       `json:"inlineData,omitempty"`
+	FunctionCall     *geminiFunctionCall     `json:"functionCall,omitempty"`
+	FunctionResponse *geminiFunctionResponse `json:"functionResponse,omitempty"`
+}
+
+type geminiFunctionCall struct {
+	Name string         `json:"name"`
+	Args map[string]any `json:"args,omitempty"`
+}
+
+type geminiFunctionResponse struct {
+	Name     string         `json:"name"`
+	Response map[string]any `json:"response"`
 }
 
 type geminiInlineData struct {
@@ -58,26 +130,31 @@ type geminiInlineData struct {
 }
 
 type geminiGenConfig struct {
-	Temperature     *float64 `json:"temperature,omitempty"`
-	TopP            *float64 `json:"topP,omitempty"`
-	MaxOutputTokens *int     `json:"maxOutputTokens,omitempty"`
-	StopSequences   []string `json:"stopSequences,omitempty"`
+	Temperature      *float64 `json:"temperature,omitempty"`
+	TopP             *float64 `json:"topP,omitempty"`
+	MaxOutputTokens  *int     `json:"maxOutputTokens,omitempty"`
+	StopSequences    []string `json:"stopSequences,omitempty"`
+	ResponseMimeType string   `json:"responseMimeType,omitempty"`
+}
+
+type geminiUsageMetadata struct {
+	PromptTokenCount     int `json:"promptTokenCount"`
+	CandidatesTokenCount int `json:"candidatesTokenCount"`
+	TotalTokenCount      int `json:"totalTokenCount"`
 }
 
 type geminiResponse struct {
 	Candidates []struct {
 		Content struct {
 			Parts []struct {
-				Text string `json:"text"`
+				Text         string              `json:"text"`
+				Thought      bool                `json:"thought,omitempty"`
+				FunctionCall *geminiFunctionCall `json:"functionCall,omitempty"`
 			} `json:"parts"`
 		} `json:"content"`
 		FinishReason string `json:"finishReason"`
 	} `json:"candidates"`
-	UsageMetadata *struct {
-		PromptTokenCount     int `json:"promptTokenCount"`
-		CandidatesTokenCount int `json:"candidatesTokenCount"`
-		TotalTokenCount      int `json:"totalTokenCount"`
-	} `json:"usageMetadata,omitempty"`
+	UsageMetadata *geminiUsageMetadata `json:"usageMetadata,omitempty"`
 }
 
 var defaultModels = []string{
@@ -192,8 +269,14 @@ func (h *Handler) ServeChatCompletions(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	r.Body = http.MaxBytesReader(w, r.Body, maxRequestBodyBytes)
 	var reqBody openAIChatRequest
 	if err := json.NewDecoder(r.Body).Decode(&reqBody); err != nil {
+		var maxBytesErr *http.MaxBytesError
+		if errors.As(err, &maxBytesErr) {
+			writeJSONError(w, http.StatusRequestEntityTooLarge, "request body exceeds 32 MiB limit")
+			return
+		}
 		writeJSONError(w, http.StatusBadRequest, "invalid OpenAI JSON payload: "+err.Error())
 		return
 	}
@@ -201,6 +284,8 @@ func (h *Handler) ServeChatCompletions(w http.ResponseWriter, r *http.Request) {
 	model := strings.TrimPrefix(strings.TrimSpace(reqBody.Model), "models/")
 	if model == "" {
 		model = "gemini-3.6-flash"
+	} else if model == "router-auto" {
+		model = resolveAutoModel(reqBody)
 	}
 
 	gemReq := convertOpenAIToGemini(reqBody)
@@ -246,25 +331,85 @@ func (h *Handler) ServeChatCompletions(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	includeUsage := reqBody.StreamOptions != nil && reqBody.StreamOptions.IncludeUsage
 	if reqBody.Stream {
-		h.streamGeminiAsOpenAI(w, resp.Body, model)
+		h.streamGeminiAsOpenAI(w, resp.Body, model, includeUsage)
 		return
 	}
 
 	h.writeGeminiAsOpenAI(w, resp.Body, model)
 }
 
+func resolveAutoModel(req openAIChatRequest) string {
+	if len(req.Tools) > 0 || len(req.Messages) > 6 {
+		return "gemini-3.6-flash"
+	}
+	totalChars := 0
+	for _, msg := range req.Messages {
+		totalChars += len(msg.Content)
+	}
+	if totalChars > 4000 {
+		return "gemini-3.6-flash"
+	}
+	return "gemini-3.5-flash-lite"
+}
+
 func convertOpenAIToGemini(req openAIChatRequest) geminiRequest {
 	var sysParts []geminiPart
 	var contents []geminiContent
+	toolCallNames := make(map[string]string)
 
 	for _, msg := range req.Messages {
+		role := strings.ToLower(strings.TrimSpace(msg.Role))
+
+		if role == "tool" {
+			funcName := msg.Name
+			if funcName == "" && msg.ToolCallID != "" {
+				funcName = toolCallNames[msg.ToolCallID]
+			}
+			if funcName == "" {
+				funcName = "tool"
+			}
+			respObj := parseToolResponseObject(msg.Content)
+			contents = append(contents, geminiContent{
+				Role: "user",
+				Parts: []geminiPart{{
+					FunctionResponse: &geminiFunctionResponse{
+						Name:     funcName,
+						Response: respObj,
+					},
+				}},
+			})
+			continue
+		}
+
 		parts := parseOpenAIContent(msg.Content)
+
+		if role == "assistant" && len(msg.ToolCalls) > 0 {
+			for _, tc := range msg.ToolCalls {
+				if tc.ID != "" && tc.Function.Name != "" {
+					toolCallNames[tc.ID] = tc.Function.Name
+				}
+				var args map[string]any
+				if strings.TrimSpace(tc.Function.Arguments) != "" {
+					_ = json.Unmarshal([]byte(tc.Function.Arguments), &args)
+				}
+				if args == nil {
+					args = map[string]any{}
+				}
+				parts = append(parts, geminiPart{
+					FunctionCall: &geminiFunctionCall{
+						Name: tc.Function.Name,
+						Args: args,
+					},
+				})
+			}
+		}
+
 		if len(parts) == 0 {
 			continue
 		}
 
-		role := strings.ToLower(strings.TrimSpace(msg.Role))
 		switch role {
 		case "system", "developer":
 			sysParts = append(sysParts, parts...)
@@ -286,6 +431,30 @@ func convertOpenAIToGemini(req openAIChatRequest) geminiRequest {
 	}
 	if len(sysParts) > 0 {
 		out.SystemInstruction = &geminiContent{Parts: sysParts}
+	}
+
+	if len(req.Tools) > 0 {
+		decls := make([]geminiFunctionDeclaration, 0, len(req.Tools))
+		for _, t := range req.Tools {
+			if t.Type != "" && t.Type != "function" {
+				continue
+			}
+			if t.Function.Name == "" {
+				continue
+			}
+			decls = append(decls, geminiFunctionDeclaration{
+				Name:        t.Function.Name,
+				Description: t.Function.Description,
+				Parameters:  t.Function.Parameters,
+			})
+		}
+		if len(decls) > 0 {
+			out.Tools = []geminiTool{{FunctionDeclarations: decls}}
+		}
+	}
+
+	if tc := parseToolChoice(req.ToolChoice); tc != nil {
+		out.ToolConfig = tc
 	}
 
 	var cfg geminiGenConfig
@@ -315,11 +484,69 @@ func convertOpenAIToGemini(req openAIChatRequest) geminiRequest {
 			}
 		}
 	}
+	if req.ResponseFormat != nil && req.ResponseFormat.Type == "json_object" {
+		cfg.ResponseMimeType = "application/json"
+		hasCfg = true
+	}
 	if hasCfg {
 		out.GenerationConfig = &cfg
 	}
 
 	return out
+}
+
+func parseToolChoice(raw json.RawMessage) *geminiToolConfig {
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" || trimmed == "null" {
+		return nil
+	}
+	var modeStr string
+	if err := json.Unmarshal(raw, &modeStr); err == nil {
+		switch strings.ToLower(strings.TrimSpace(modeStr)) {
+		case "none":
+			return &geminiToolConfig{FunctionCallingConfig: &geminiFunctionCallingConfig{Mode: "NONE"}}
+		case "auto":
+			return &geminiToolConfig{FunctionCallingConfig: &geminiFunctionCallingConfig{Mode: "AUTO"}}
+		case "required":
+			return &geminiToolConfig{FunctionCallingConfig: &geminiFunctionCallingConfig{Mode: "ANY"}}
+		}
+		return nil
+	}
+	var obj struct {
+		Type     string `json:"type"`
+		Function struct {
+			Name string `json:"name"`
+		} `json:"function"`
+	}
+	if err := json.Unmarshal(raw, &obj); err == nil && obj.Function.Name != "" {
+		return &geminiToolConfig{
+			FunctionCallingConfig: &geminiFunctionCallingConfig{
+				Mode:                 "ANY",
+				AllowedFunctionNames: []string{obj.Function.Name},
+			},
+		}
+	}
+	return nil
+}
+
+func parseToolResponseObject(raw json.RawMessage) map[string]any {
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" || trimmed == "null" {
+		return map[string]any{"result": ""}
+	}
+	var str string
+	if err := json.Unmarshal(raw, &str); err == nil {
+		var obj map[string]any
+		if json.Unmarshal([]byte(str), &obj) == nil && obj != nil {
+			return obj
+		}
+		return map[string]any{"result": str}
+	}
+	var obj map[string]any
+	if err := json.Unmarshal(raw, &obj); err == nil && obj != nil {
+		return obj
+	}
+	return map[string]any{"result": trimmed}
 }
 
 func parseOpenAIContent(raw json.RawMessage) []geminiPart {
@@ -389,14 +616,38 @@ func (h *Handler) writeGeminiAsOpenAI(w http.ResponseWriter, body io.Reader, mod
 	}
 
 	var textBuilder strings.Builder
+	var reasoningBuilder strings.Builder
+	var toolCalls []map[string]any
 	var finishReason *string
 
 	if len(gemResp.Candidates) > 0 {
 		cand := gemResp.Candidates[0]
-		for _, p := range cand.Content.Parts {
-			textBuilder.WriteString(p.Text)
+		for i, p := range cand.Content.Parts {
+			if p.FunctionCall != nil {
+				argsBytes, _ := json.Marshal(p.FunctionCall.Args)
+				if len(argsBytes) == 0 || string(argsBytes) == "null" {
+					argsBytes = []byte("{}")
+				}
+				toolCalls = append(toolCalls, map[string]any{
+					"id":   fmt.Sprintf("call_%d_%d", time.Now().UnixNano(), i),
+					"type": "function",
+					"function": map[string]any{
+						"name":      p.FunctionCall.Name,
+						"arguments": string(argsBytes),
+					},
+				})
+				continue
+			}
+			if p.Thought {
+				reasoningBuilder.WriteString(p.Text)
+			} else {
+				textBuilder.WriteString(p.Text)
+			}
 		}
-		if cand.FinishReason != "" {
+		if len(toolCalls) > 0 && (cand.FinishReason == "" || cand.FinishReason == "STOP") {
+			tcReason := "tool_calls"
+			finishReason = &tcReason
+		} else if cand.FinishReason != "" {
 			mapped := mapFinishReason(cand.FinishReason)
 			finishReason = &mapped
 		}
@@ -413,6 +664,21 @@ func (h *Handler) writeGeminiAsOpenAI(w http.ResponseWriter, body io.Reader, mod
 		usage["total_tokens"] = gemResp.UsageMetadata.TotalTokenCount
 	}
 
+	msg := map[string]any{
+		"role": "assistant",
+	}
+	if textBuilder.Len() == 0 && len(toolCalls) > 0 {
+		msg["content"] = nil
+	} else {
+		msg["content"] = textBuilder.String()
+	}
+	if reasoningBuilder.Len() > 0 {
+		msg["reasoning_content"] = reasoningBuilder.String()
+	}
+	if len(toolCalls) > 0 {
+		msg["tool_calls"] = toolCalls
+	}
+
 	resp := map[string]any{
 		"id":      fmt.Sprintf("chatcmpl-%d", time.Now().UnixNano()),
 		"object":  "chat.completion",
@@ -420,11 +686,8 @@ func (h *Handler) writeGeminiAsOpenAI(w http.ResponseWriter, body io.Reader, mod
 		"model":   model,
 		"choices": []map[string]any{
 			{
-				"index": 0,
-				"message": map[string]any{
-					"role":    "assistant",
-					"content": textBuilder.String(),
-				},
+				"index":         0,
+				"message":       msg,
 				"finish_reason": finishReason,
 			},
 		},
@@ -435,7 +698,7 @@ func (h *Handler) writeGeminiAsOpenAI(w http.ResponseWriter, body io.Reader, mod
 	_ = json.NewEncoder(w).Encode(resp)
 }
 
-func (h *Handler) streamGeminiAsOpenAI(w http.ResponseWriter, body io.Reader, model string) {
+func (h *Handler) streamGeminiAsOpenAI(w http.ResponseWriter, body io.Reader, model string, includeUsage bool) {
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("Connection", "keep-alive")
@@ -450,6 +713,9 @@ func (h *Handler) streamGeminiAsOpenAI(w http.ResponseWriter, body io.Reader, mo
 	created := time.Now().Unix()
 	sentRole := false
 	sentFinish := false
+	hasToolCalls := false
+	toolCallIdx := 0
+	var lastUsage *geminiUsageMetadata
 
 	scanner := bufio.NewScanner(body)
 	scanner.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
@@ -469,14 +735,42 @@ func (h *Handler) streamGeminiAsOpenAI(w http.ResponseWriter, body io.Reader, mo
 			continue
 		}
 
+		if gemChunk.UsageMetadata != nil {
+			lastUsage = gemChunk.UsageMetadata
+		}
+
 		if len(gemChunk.Candidates) == 0 {
 			continue
 		}
 
 		cand := gemChunk.Candidates[0]
 		var deltaText strings.Builder
+		var deltaReasoning strings.Builder
+		var deltaToolCalls []map[string]any
 		for _, p := range cand.Content.Parts {
-			deltaText.WriteString(p.Text)
+			if p.FunctionCall != nil {
+				argsBytes, _ := json.Marshal(p.FunctionCall.Args)
+				if len(argsBytes) == 0 || string(argsBytes) == "null" {
+					argsBytes = []byte("{}")
+				}
+				deltaToolCalls = append(deltaToolCalls, map[string]any{
+					"index": toolCallIdx,
+					"id":    fmt.Sprintf("call_%d_%d", created, toolCallIdx),
+					"type":  "function",
+					"function": map[string]any{
+						"name":      p.FunctionCall.Name,
+						"arguments": string(argsBytes),
+					},
+				})
+				toolCallIdx++
+				hasToolCalls = true
+				continue
+			}
+			if p.Thought {
+				deltaReasoning.WriteString(p.Text)
+			} else {
+				deltaText.WriteString(p.Text)
+			}
 		}
 
 		delta := map[string]any{}
@@ -484,13 +778,22 @@ func (h *Handler) streamGeminiAsOpenAI(w http.ResponseWriter, body io.Reader, mo
 			delta["role"] = "assistant"
 			sentRole = true
 		}
+		if deltaReasoning.Len() > 0 {
+			delta["reasoning_content"] = deltaReasoning.String()
+		}
 		if deltaText.Len() > 0 {
 			delta["content"] = deltaText.String()
+		}
+		if len(deltaToolCalls) > 0 {
+			delta["tool_calls"] = deltaToolCalls
 		}
 
 		var finishReason *string
 		if cand.FinishReason != "" {
 			mapped := mapFinishReason(cand.FinishReason)
+			if hasToolCalls && mapped == "stop" {
+				mapped = "tool_calls"
+			}
 			finishReason = &mapped
 			sentFinish = true
 		}
@@ -523,8 +826,18 @@ func (h *Handler) streamGeminiAsOpenAI(w http.ResponseWriter, body io.Reader, mo
 		}
 	}
 
+	if err := scanner.Err(); err != nil {
+		if canFlush {
+			flusher.Flush()
+		}
+		return
+	}
+
 	if !sentFinish {
 		stop := "stop"
+		if hasToolCalls {
+			stop = "tool_calls"
+		}
 		finalChunk := map[string]any{
 			"id":      chunkID,
 			"object":  "chat.completion.chunk",
@@ -539,6 +852,24 @@ func (h *Handler) streamGeminiAsOpenAI(w http.ResponseWriter, body io.Reader, mo
 			},
 		}
 		if b, err := json.Marshal(finalChunk); err == nil {
+			_, _ = fmt.Fprintf(w, "data: %s\n\n", b)
+		}
+	}
+
+	if includeUsage && lastUsage != nil {
+		usageChunk := map[string]any{
+			"id":      chunkID,
+			"object":  "chat.completion.chunk",
+			"created": created,
+			"model":   model,
+			"choices": []map[string]any{},
+			"usage": map[string]int{
+				"prompt_tokens":     lastUsage.PromptTokenCount,
+				"completion_tokens": lastUsage.CandidatesTokenCount,
+				"total_tokens":      lastUsage.TotalTokenCount,
+			},
+		}
+		if b, err := json.Marshal(usageChunk); err == nil {
 			_, _ = fmt.Fprintf(w, "data: %s\n\n", b)
 		}
 	}

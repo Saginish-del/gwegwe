@@ -74,7 +74,7 @@ func (p *Pool) CheckAll(ctx context.Context) CheckSummary {
 				summary.Details[pos] = SlotCheckDetail{
 					Index:     s.Index,
 					MaskedKey: maskKey(s.Key),
-					Proxy:     s.Proxy,
+					Proxy:     MaskProxy(s.Proxy),
 					Result:    "error",
 					Message:   msg,
 				}
@@ -114,7 +114,7 @@ func (p *Pool) checkSingleSlot(parentCtx context.Context, s *Slot) SlotCheckDeta
 	detail := SlotCheckDetail{
 		Index:     s.Index,
 		MaskedKey: maskKey(s.Key),
-		Proxy:     s.Proxy,
+		Proxy:     MaskProxy(s.Proxy),
 	}
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, checkEndpoint, bytes.NewReader([]byte(checkPayload)))
@@ -132,7 +132,7 @@ func (p *Pool) checkSingleSlot(parentCtx context.Context, s *Slot) SlotCheckDeta
 		p.MarkNetworkError(s, err)
 		detail.Result = "error"
 		detail.Message = err.Error()
-		log.Printf("[check] slot #%d (%s) proxy=%q: network error: %v", s.Index, detail.MaskedKey, s.Proxy, err)
+		log.Printf("[check] slot #%d (%s) proxy=%q: network error: %v", s.Index, detail.MaskedKey, MaskProxy(s.Proxy), err)
 		return detail
 	}
 	body, _ := io.ReadAll(io.LimitReader(resp.Body, 32*1024))

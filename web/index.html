@@ -477,6 +477,14 @@
       }
     }
 
+    async function parseJSONSafe(res) {
+      try {
+        return await res.json();
+      } catch (_) {
+        return {};
+      }
+    }
+
     async function releaseLease(payload) {
       try {
         const res = await fetch('/api/sessions/release', {
@@ -484,9 +492,9 @@
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(payload || {})
         });
-        const data = await res.json();
+        const data = await parseJSONSafe(res);
         if (!res.ok) {
-          showToast(data.error || 'Не удалось сбросить бронь', 'err');
+          showToast(data.error || `Не удалось сбросить бронь (${res.status})`, 'err');
           return;
         }
         showToast(`Освобождено броней: ${data.released}`, 'ok');
@@ -512,10 +520,15 @@
     async function loadStats() {
       try {
         const res = await fetch('/api/stats');
-        if (!res.ok) return;
-        const data = await res.json();
+        const data = await parseJSONSafe(res);
+        if (!res.ok) {
+          showToast(data.error || `Ошибка загрузки статистики (${res.status})`, 'err');
+          return;
+        }
         applyStats(data);
-      } catch (_) {}
+      } catch (e) {
+        showToast('Ошибка загрузки статистики: ' + e.message, 'err');
+      }
     }
 
     btnReleaseAll.addEventListener('click', () => releaseLease({}));
@@ -523,12 +536,15 @@
     async function loadPoolFiles() {
       try {
         const res = await fetch('/api/pool');
-        if (!res.ok) return;
-        const data = await res.json();
+        const data = await parseJSONSafe(res);
+        if (!res.ok) {
+          showToast(data.error || `Не удалось загрузить keys.txt / proxies.txt (${res.status})`, 'err');
+          return;
+        }
         elKeys.value = data.keys || '';
         elProxiesInput.value = data.proxies || '';
-      } catch (_) {
-        showToast('Не удалось загрузить keys.txt / proxies.txt', 'err');
+      } catch (e) {
+        showToast('Не удалось загрузить keys.txt / proxies.txt: ' + e.message, 'err');
       }
     }
 
@@ -543,9 +559,9 @@
             proxies: elProxiesInput.value
           })
         });
-        const data = await res.json();
+        const data = await parseJSONSafe(res);
         if (!res.ok) {
-          showToast(data.error || 'Ошибка сохранения пула', 'err');
+          showToast(data.error || `Ошибка сохранения пула (${res.status})`, 'err');
           return;
         }
         showToast(`Пул сохранён: ключей ${data.total_keys}, прокси ${data.active_proxies}`, 'ok');
@@ -563,9 +579,9 @@
       btnCheck.textContent = 'Проверка...';
       try {
         const res = await fetch('/api/check', { method: 'POST' });
-        const data = await res.json();
+        const data = await parseJSONSafe(res);
         if (!res.ok) {
-          showToast(data.error || 'Ошибка проверки ключей', 'err');
+          showToast(data.error || `Ошибка проверки ключей (${res.status})`, 'err');
           return;
         }
         let msg = `Проверка завершена (${data.total}): живых ${data.alive}, мёртвых ${data.dead}, 429 ${data.rate_limited}, ошибок ${data.errors}`;
@@ -586,9 +602,9 @@
       btnZed.disabled = true;
       try {
         const res = await fetch('/api/zed', { method: 'POST' });
-        const data = await res.json();
+        const data = await parseJSONSafe(res);
         if (!res.ok) {
-          showToast(data.error || 'Не удалось настроить Zed', 'err');
+          showToast(data.error || `Не удалось настроить Zed (${res.status})`, 'err');
           return;
         }
         showToast(`Zed настроен: ${data.config_path}`, 'ok');

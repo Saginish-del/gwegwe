@@ -5,13 +5,16 @@ import (
 	_ "embed"
 	"encoding/json"
 	"errors"
+	"io"
 	"log"
+	"mime"
 	"net"
 	"net/http"
 	"os"
 	"os/exec"
 	"os/signal"
 	"runtime"
+	"strings"
 	"syscall"
 	"time"
 
@@ -83,7 +86,10 @@ func main() {
 			SessionID string `json:"session_id"`
 		}
 		if r.Body != nil {
-			_ = json.NewDecoder(r.Body).Decode(&req)
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil && !errors.Is(err, io.EOF) {
+				writeAPIError(w, http.StatusBadRequest, "invalid JSON: "+err.Error())
+				return
+			}
 		}
 
 		released := 0
@@ -171,8 +177,13 @@ func main() {
 		log.Fatalf("failed to listen on %s: %v", listenAddr, err)
 	}
 
+	_, port, err := net.SplitHostPort(listenAddr)
+	if err != nil || port == "" {
+		port = "4000"
+	}
+
 	srv := &http.Server{
-		Handler:           mux,
+		Handler:           apiSecurityMiddleware(mux, port),
 		ReadHeaderTimeout: 15 * time.Second,
 		WriteTimeout:      0, // Disabled: infinite wait allowed for long retries/streams
 	}
@@ -217,6 +228,50 @@ func openWindowsUI(targetURL string) {
 
 	// Fallback to the default Windows browser.
 	_ = exec.Command("rundll32", "url.dll,FileProtocolHandler", targetURL).Start()
+}
+
+const maxAPIBodyBytes = 4 << 20 // 4 MiB
+
+func apiSecurityMiddleware(next http.Handler, port string) http.Handler {
+	allowedHosts := map[string]bool{
+		"127.0.0.1:" + port: true,
+		"localhost:" + port: true,
+	}
+	allowedOrigins := map[string]bool{
+		"http://127.0.0.1:" + port: true,
+		"http://localhost:" + port: true,
+	}
+
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.URL.Path, "/api/") {
+			host := strings.ToLower(strings.TrimSpace(r.Host))
+			if !allowedHosts[host] {
+				writeAPIError(w, http.StatusForbidden, "forbidden host")
+				return
+			}
+
+			if origin := strings.TrimSpace(r.Header.Get("Origin")); origin != "" {
+				if !allowedOrigins[strings.ToLower(origin)] {
+					writeAPIError(w, http.StatusForbidden, "forbidden origin")
+					return
+				}
+			}
+
+			if r.Method == http.MethodPost && r.ContentLength > 0 {
+				mediaType, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
+				if err != nil || mediaType != "application/json" {
+					writeAPIError(w, http.StatusUnsupportedMediaType, "Content-Type must be application/json")
+					return
+				}
+			}
+
+			if r.Body != nil {
+				r.Body = http.MaxBytesReader(w, r.Body, maxAPIBodyBytes)
+			}
+		}
+
+		next.ServeHTTP(w, r)
+	})
 }
 
 func writeAPIJSON(w http.ResponseWriter, status int, payload any) {

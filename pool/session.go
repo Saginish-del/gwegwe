@@ -358,22 +358,26 @@ func (p *Pool) findMatchingSessionLocked(hint SessionHint, now time.Time) *Sessi
 		return pendingCandidate
 	}
 
-	// Turn2Hash == "" (first turn / retry before first model reply).
-	var retryCandidate *SessionLease
+	// Turn2Hash == "" (first turn retry or continuation with empty Turn2Hash).
+	var candidate *SessionLease
 	for _, l := range p.sessions {
-		if l.ExplicitID != "" || l.Turn1Hash != hint.Turn1Hash {
+		if l.ExplicitID != "" || l.Turn1Hash != hint.Turn1Hash || l.Turn2Hash != "" {
 			continue
 		}
-		if l.LastMsgCount > 1 || l.Turn2Hash != "" {
-			continue
-		}
-		if now.Sub(l.LastUsed) < sameTurnRetryWindow {
-			if retryCandidate == nil || l.LastUsed.After(retryCandidate.LastUsed) {
-				retryCandidate = l
+		if hint.MsgCount <= 1 {
+			if l.LastMsgCount > 1 || now.Sub(l.LastUsed) >= sameTurnRetryWindow {
+				continue
+			}
+		} else {
+			if l.LastMsgCount > hint.MsgCount {
+				continue
 			}
 		}
+		if candidate == nil || l.LastUsed.After(candidate.LastUsed) {
+			candidate = l
+		}
 	}
-	return retryCandidate
+	return candidate
 }
 
 func (p *Pool) updateLeaseLocked(l *SessionLease, hint SessionHint, now time.Time, ttl time.Duration) {

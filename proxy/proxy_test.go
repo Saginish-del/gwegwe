@@ -146,3 +146,39 @@ func TestProxyRetryAndFallback(t *testing.T) {
 		}
 	})
 }
+
+func TestDoWithRetryClearsLastErrorOn2xx(t *testing.T) {
+	tmpDir := t.TempDir()
+	keysFile := filepath.Join(tmpDir, "keys.txt")
+	proxiesFile := filepath.Join(tmpDir, "proxies.txt")
+	_ = os.WriteFile(keysFile, []byte("key1\n"), 0600)
+	_ = os.WriteFile(proxiesFile, []byte(""), 0600)
+
+	p, err := pool.NewPool(keysFile, proxiesFile)
+	if err != nil {
+		t.Fatalf("failed to create pool: %v", err)
+	}
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer server.Close()
+
+	slots := p.SnapshotSlots()
+	slots[0].Client = server.Client()
+	slots[0].LastError = "previous transient error"
+
+	handler := NewHandler(p)
+	resp, slot, release, err := handler.doWithRetry(context.Background(), "gemini-3.6-flash", func(s *pool.Slot) (*http.Request, error) {
+		return http.NewRequest(http.MethodPost, server.URL, nil)
+	})
+	if err != nil {
+		t.Fatalf("expected success, got err: %v", err)
+	}
+	resp.Body.Close()
+	release()
+
+	if slot.LastError != "" {
+		t.Fatalf("expected LastError to be cleared on 2xx, got %q", slot.LastError)
+	}
+}
