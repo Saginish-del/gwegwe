@@ -1,0 +1,7 @@
+keys.txt
+proxies.txt
+.env*
+*.log
+gemini-router
+gemini-router.new
+gemini-router.exe

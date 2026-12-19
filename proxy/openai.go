@@ -1,0 +1,575 @@
+package proxy
+
+import (
+	"bufio"
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"strings"
+	"time"
+
+	"gemini-router/pool"
+)
+
+type openAIChatRequest struct {
+	Model       string          `json:"model"`
+	Messages    []openAIMessage `json:"messages"`
+	Stream      bool            `json:"stream"`
+	Temperature *float64        `json:"temperature,omitempty"`
+	TopP        *float64        `json:"top_p,omitempty"`
+	MaxTokens   *int            `json:"max_tokens,omitempty"`
+	Stop        json.RawMessage `json:"stop,omitempty"`
+}
+
+type openAIMessage struct {
+	Role    string          `json:"role"`
+	Content json.RawMessage `json:"content"`
+}
+
+type openAIContentPart struct {
+	Type     string `json:"type"`
+	Text     string `json:"text,omitempty"`
+	ImageURL *struct {
+		URL string `json:"url"`
+	} `json:"image_url,omitempty"`
+}
+
+type geminiRequest struct {
+	SystemInstruction *geminiContent   `json:"systemInstruction,omitempty"`
+	Contents          []geminiContent  `json:"contents"`
+	GenerationConfig  *geminiGenConfig `json:"generationConfig,omitempty"`
+}
+
+type geminiContent struct {
+	Role  string       `json:"role,omitempty"`
+	Parts []geminiPart `json:"parts"`
+}
+
+type geminiPart struct {
+	Text       string            `json:"text,omitempty"`
+	InlineData *geminiInlineData `json:"inlineData,omitempty"`
+}
+
+type geminiInlineData struct {
+	MimeType string `json:"mimeType"`
+	Data     string `json:"data"`
+}
+
+type geminiGenConfig struct {
+	Temperature     *float64 `json:"temperature,omitempty"`
+	TopP            *float64 `json:"topP,omitempty"`
+	MaxOutputTokens *int     `json:"maxOutputTokens,omitempty"`
+	StopSequences   []string `json:"stopSequences,omitempty"`
+}
+
+type geminiResponse struct {
+	Candidates []struct {
+		Content struct {
+			Parts []struct {
+				Text string `json:"text"`
+			} `json:"parts"`
+		} `json:"content"`
+		FinishReason string `json:"finishReason"`
+	} `json:"candidates"`
+	UsageMetadata *struct {
+		PromptTokenCount     int `json:"promptTokenCount"`
+		CandidatesTokenCount int `json:"candidatesTokenCount"`
+		TotalTokenCount      int `json:"totalTokenCount"`
+	} `json:"usageMetadata,omitempty"`
+}
+
+var defaultModels = []string{
+	"gemini-helium",
+	"gemini-4-hydrogen",
+	"gemini-3.8-flash",
+	"gemini-3.6-flash",
+	"gemini-3-flash-preview",
+	"gemini-3.5-flash-lite",
+}
+
+// ServeModels handles GET /v1/models in OpenAI-compatible format.
+func (h *Handler) ServeModels(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+
+	targetURL := geminiBaseURL + "/v1beta/models"
+	resp, _, release, err := h.doWithRetry(r.Context(), "models", func(slot *pool.Slot) (*http.Request, error) {
+		req, err := http.NewRequestWithContext(r.Context(), http.MethodGet, targetURL, nil)
+		if err != nil {
+			return nil, err
+		}
+		req.Header.Set("x-goog-api-key", slot.Key)
+		return req, nil
+	})
+	if err != nil {
+		// Return fallback model list if pool has no keys yet.
+		writeFallbackModels(w)
+		return
+	}
+	defer release()
+	defer resp.Body.Close()
+
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		writeFallbackModels(w)
+		return
+	}
+
+	var geminiModels struct {
+		Models []struct {
+			Name string `json:"name"`
+		} `json:"models"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&geminiModels); err != nil {
+		writeFallbackModels(w)
+		return
+	}
+
+	type modelItem struct {
+		ID      string `json:"id"`
+		Object  string `json:"object"`
+		Created int64  `json:"created"`
+		OwnedBy string `json:"owned_by"`
+	}
+
+	seen := make(map[string]bool, len(defaultModels)+len(geminiModels.Models))
+	items := make([]modelItem, 0, len(defaultModels)+len(geminiModels.Models))
+
+	for _, id := range defaultModels {
+		seen[id] = true
+		items = append(items, modelItem{
+			ID:      id,
+			Object:  "model",
+			Created: 1700000000,
+			OwnedBy: "google",
+		})
+	}
+	for _, m := range geminiModels.Models {
+		id := strings.TrimPrefix(m.Name, "models/")
+		if !strings.Contains(id, "gemini") || seen[id] {
+			continue
+		}
+		seen[id] = true
+		items = append(items, modelItem{
+			ID:      id,
+			Object:  "model",
+			Created: 1700000000,
+			OwnedBy: "google",
+		})
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"object": "list",
+		"data":   items,
+	})
+}
+
+func writeFallbackModels(w http.ResponseWriter) {
+	items := make([]map[string]any, 0, len(defaultModels))
+	for _, id := range defaultModels {
+		items = append(items, map[string]any{
+			"id":       id,
+			"object":   "model",
+			"created":  1700000000,
+			"owned_by": "google",
+		})
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"object": "list",
+		"data":   items,
+	})
+}
+
+// ServeChatCompletions handles POST /v1/chat/completions in OpenAI-compatible format.
+func (h *Handler) ServeChatCompletions(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+
+	var reqBody openAIChatRequest
+	if err := json.NewDecoder(r.Body).Decode(&reqBody); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "invalid OpenAI JSON payload: "+err.Error())
+		return
+	}
+
+	model := strings.TrimPrefix(strings.TrimSpace(reqBody.Model), "models/")
+	if model == "" {
+		model = "gemini-3.6-flash"
+	}
+
+	gemReq := convertOpenAIToGemini(reqBody)
+	gemBytes, err := json.Marshal(gemReq)
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, "failed to marshal Gemini payload: "+err.Error())
+		return
+	}
+
+	action := "generateContent"
+	if reqBody.Stream {
+		action = "streamGenerateContent?alt=sse"
+	}
+	targetURL := fmt.Sprintf("%s/v1beta/models/%s:%s", geminiBaseURL, model, action)
+
+	hint := extractSessionHintFromOpenAI(r.Header, reqBody)
+
+	resp, _, release, err := h.doWithRetrySession(r.Context(), model, hint, func(slot *pool.Slot) (*http.Request, error) {
+		req, err := http.NewRequestWithContext(r.Context(), http.MethodPost, targetURL, bytes.NewReader(gemBytes))
+		if err != nil {
+			return nil, err
+		}
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("x-goog-api-key", slot.Key)
+		return req, nil
+	})
+	if err != nil {
+		writePoolExhaustedError(w, err)
+		return
+	}
+	defer release()
+	defer resp.Body.Close()
+
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		errBytes, _ := io.ReadAll(io.LimitReader(resp.Body, 256*1024))
+		writeJSONError(w, resp.StatusCode, string(errBytes))
+		return
+	}
+
+	if resp.Request != nil && resp.Request.URL != nil {
+		if m := parseModelFromPath(resp.Request.URL.Path); m != "" {
+			model = m
+		}
+	}
+
+	if reqBody.Stream {
+		h.streamGeminiAsOpenAI(w, resp.Body, model)
+		return
+	}
+
+	h.writeGeminiAsOpenAI(w, resp.Body, model)
+}
+
+func convertOpenAIToGemini(req openAIChatRequest) geminiRequest {
+	var sysParts []geminiPart
+	var contents []geminiContent
+
+	for _, msg := range req.Messages {
+		parts := parseOpenAIContent(msg.Content)
+		if len(parts) == 0 {
+			continue
+		}
+
+		role := strings.ToLower(strings.TrimSpace(msg.Role))
+		switch role {
+		case "system", "developer":
+			sysParts = append(sysParts, parts...)
+		case "assistant":
+			contents = append(contents, geminiContent{
+				Role:  "model",
+				Parts: parts,
+			})
+		default:
+			contents = append(contents, geminiContent{
+				Role:  "user",
+				Parts: parts,
+			})
+		}
+	}
+
+	out := geminiRequest{
+		Contents: contents,
+	}
+	if len(sysParts) > 0 {
+		out.SystemInstruction = &geminiContent{Parts: sysParts}
+	}
+
+	var cfg geminiGenConfig
+	hasCfg := false
+	if req.Temperature != nil {
+		cfg.Temperature = req.Temperature
+		hasCfg = true
+	}
+	if req.TopP != nil {
+		cfg.TopP = req.TopP
+		hasCfg = true
+	}
+	if req.MaxTokens != nil {
+		cfg.MaxOutputTokens = req.MaxTokens
+		hasCfg = true
+	}
+	if len(req.Stop) > 0 && string(req.Stop) != "null" {
+		var single string
+		if err := json.Unmarshal(req.Stop, &single); err == nil && single != "" {
+			cfg.StopSequences = []string{single}
+			hasCfg = true
+		} else {
+			var multi []string
+			if err := json.Unmarshal(req.Stop, &multi); err == nil && len(multi) > 0 {
+				cfg.StopSequences = multi
+				hasCfg = true
+			}
+		}
+	}
+	if hasCfg {
+		out.GenerationConfig = &cfg
+	}
+
+	return out
+}
+
+func parseOpenAIContent(raw json.RawMessage) []geminiPart {
+	if len(raw) == 0 || string(raw) == "null" {
+		return nil
+	}
+
+	var text string
+	if err := json.Unmarshal(raw, &text); err == nil {
+		if text == "" {
+			return nil
+		}
+		return []geminiPart{{Text: text}}
+	}
+
+	var parts []openAIContentPart
+	if err := json.Unmarshal(raw, &parts); err != nil {
+		return nil
+	}
+
+	out := make([]geminiPart, 0, len(parts))
+	for _, p := range parts {
+		switch p.Type {
+		case "text":
+			if p.Text != "" {
+				out = append(out, geminiPart{Text: p.Text})
+			}
+		case "image_url":
+			if p.ImageURL != nil && strings.HasPrefix(p.ImageURL.URL, "data:") {
+				if mimeType, b64, ok := parseDataURL(p.ImageURL.URL); ok {
+					out = append(out, geminiPart{
+						InlineData: &geminiInlineData{
+							MimeType: mimeType,
+							Data:     b64,
+						},
+					})
+				}
+			}
+		}
+	}
+	return out
+}
+
+func parseDataURL(dataURL string) (mimeType, b64Data string, ok bool) {
+	rest := strings.TrimPrefix(dataURL, "data:")
+	commaIdx := strings.IndexByte(rest, ',')
+	if commaIdx < 0 {
+		return "", "", false
+	}
+	meta := rest[:commaIdx]
+	b64Data = rest[commaIdx+1:]
+	if !strings.Contains(meta, ";base64") {
+		return "", "", false
+	}
+	mimeType = strings.TrimSuffix(meta, ";base64")
+	if mimeType == "" {
+		mimeType = "image/png"
+	}
+	return mimeType, b64Data, true
+}
+
+func (h *Handler) writeGeminiAsOpenAI(w http.ResponseWriter, body io.Reader, model string) {
+	var gemResp geminiResponse
+	if err := json.NewDecoder(body).Decode(&gemResp); err != nil {
+		writeJSONError(w, http.StatusBadGateway, "failed to decode Gemini response: "+err.Error())
+		return
+	}
+
+	var textBuilder strings.Builder
+	var finishReason *string
+
+	if len(gemResp.Candidates) > 0 {
+		cand := gemResp.Candidates[0]
+		for _, p := range cand.Content.Parts {
+			textBuilder.WriteString(p.Text)
+		}
+		if cand.FinishReason != "" {
+			mapped := mapFinishReason(cand.FinishReason)
+			finishReason = &mapped
+		}
+	}
+
+	usage := map[string]int{
+		"prompt_tokens":     0,
+		"completion_tokens": 0,
+		"total_tokens":      0,
+	}
+	if gemResp.UsageMetadata != nil {
+		usage["prompt_tokens"] = gemResp.UsageMetadata.PromptTokenCount
+		usage["completion_tokens"] = gemResp.UsageMetadata.CandidatesTokenCount
+		usage["total_tokens"] = gemResp.UsageMetadata.TotalTokenCount
+	}
+
+	resp := map[string]any{
+		"id":      fmt.Sprintf("chatcmpl-%d", time.Now().UnixNano()),
+		"object":  "chat.completion",
+		"created": time.Now().Unix(),
+		"model":   model,
+		"choices": []map[string]any{
+			{
+				"index": 0,
+				"message": map[string]any{
+					"role":    "assistant",
+					"content": textBuilder.String(),
+				},
+				"finish_reason": finishReason,
+			},
+		},
+		"usage": usage,
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(resp)
+}
+
+func (h *Handler) streamGeminiAsOpenAI(w http.ResponseWriter, body io.Reader, model string) {
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("Connection", "keep-alive")
+	w.WriteHeader(http.StatusOK)
+
+	flusher, canFlush := w.(http.Flusher)
+	if canFlush {
+		flusher.Flush()
+	}
+
+	chunkID := fmt.Sprintf("chatcmpl-%d", time.Now().UnixNano())
+	created := time.Now().Unix()
+	sentRole := false
+	sentFinish := false
+
+	scanner := bufio.NewScanner(body)
+	scanner.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
+
+	for scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
+		if !strings.HasPrefix(line, "data:") {
+			continue
+		}
+		payload := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
+		if payload == "" || payload == "[DONE]" {
+			continue
+		}
+
+		var gemChunk geminiResponse
+		if err := json.Unmarshal([]byte(payload), &gemChunk); err != nil {
+			continue
+		}
+
+		if len(gemChunk.Candidates) == 0 {
+			continue
+		}
+
+		cand := gemChunk.Candidates[0]
+		var deltaText strings.Builder
+		for _, p := range cand.Content.Parts {
+			deltaText.WriteString(p.Text)
+		}
+
+		delta := map[string]any{}
+		if !sentRole {
+			delta["role"] = "assistant"
+			sentRole = true
+		}
+		if deltaText.Len() > 0 {
+			delta["content"] = deltaText.String()
+		}
+
+		var finishReason *string
+		if cand.FinishReason != "" {
+			mapped := mapFinishReason(cand.FinishReason)
+			finishReason = &mapped
+			sentFinish = true
+		}
+
+		if len(delta) == 0 && finishReason == nil {
+			continue
+		}
+
+		chunkObj := map[string]any{
+			"id":      chunkID,
+			"object":  "chat.completion.chunk",
+			"created": created,
+			"model":   model,
+			"choices": []map[string]any{
+				{
+					"index":         0,
+					"delta":         delta,
+					"finish_reason": finishReason,
+				},
+			},
+		}
+
+		b, err := json.Marshal(chunkObj)
+		if err != nil {
+			continue
+		}
+		_, _ = fmt.Fprintf(w, "data: %s\n\n", b)
+		if canFlush {
+			flusher.Flush()
+		}
+	}
+
+	if !sentFinish {
+		stop := "stop"
+		finalChunk := map[string]any{
+			"id":      chunkID,
+			"object":  "chat.completion.chunk",
+			"created": created,
+			"model":   model,
+			"choices": []map[string]any{
+				{
+					"index":         0,
+					"delta":         map[string]any{},
+					"finish_reason": stop,
+				},
+			},
+		}
+		if b, err := json.Marshal(finalChunk); err == nil {
+			_, _ = fmt.Fprintf(w, "data: %s\n\n", b)
+		}
+	}
+
+	_, _ = io.WriteString(w, "data: [DONE]\n\n")
+	if canFlush {
+		flusher.Flush()
+	}
+}
+
+func mapFinishReason(geminiReason string) string {
+	switch geminiReason {
+	case "STOP":
+		return "stop"
+	case "MAX_TOKENS":
+		return "length"
+	case "SAFETY", "RECITATION":
+		return "content_filter"
+	default:
+		return "stop"
+	}
+}
+
+func parseModelFromPath(path string) string {
+	idx := strings.Index(path, "/models/")
+	if idx < 0 {
+		return ""
+	}
+	rest := path[idx+len("/models/"):]
+	if colonIdx := strings.IndexByte(rest, ':'); colonIdx >= 0 {
+		return rest[:colonIdx]
+	}
+	return rest
+}

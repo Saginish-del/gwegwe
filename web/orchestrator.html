@@ -1,0 +1,883 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>gemini-router — Окестр агентов</title>
+  <style>
+    :root {
+      --bg: #0d1117;
+      --panel: #161b22;
+      --panel-hover: #1c2128;
+      --border: #30363d;
+      --text: #e6edf3;
+      --muted: #8b949e;
+      --accent: #58a6ff;
+      --green: #3fb950;
+      --yellow: #d29922;
+      --red: #f85149;
+      --purple: #bc8cff;
+      --btn-bg: #21262d;
+      --btn-hover: #30363d;
+    }
+
+    * { box-sizing: border-box; }
+
+    body {
+      margin: 0;
+      padding: 16px;
+      background: var(--bg);
+      color: var(--text);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+      font-size: 13px;
+      line-height: 1.45;
+    }
+
+    .container {
+      max-width: 1200px;
+      margin: 0 auto;
+      display: flex;
+      flex-direction: column;
+      gap: 16px;
+    }
+
+    header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding-bottom: 12px;
+      border-bottom: 1px solid var(--border);
+    }
+
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      font-size: 16px;
+      font-weight: 600;
+      letter-spacing: -0.01em;
+    }
+
+    .dot {
+      width: 9px;
+      height: 9px;
+      border-radius: 50%;
+      background: var(--muted);
+      box-shadow: 0 0 8px var(--muted);
+      transition: background 0.3s, box-shadow 0.3s;
+    }
+    .dot.connected { background: var(--green); box-shadow: 0 0 8px var(--green); }
+    .dot.disconnected { background: var(--red); box-shadow: 0 0 8px var(--red); }
+
+    .nav-links {
+      display: flex;
+      gap: 10px;
+      align-items: center;
+    }
+
+    a.nav-btn {
+      color: var(--accent);
+      text-decoration: none;
+      background: var(--panel);
+      border: 1px solid var(--border);
+      padding: 5px 10px;
+      border-radius: 6px;
+      font-size: 12px;
+      font-weight: 500;
+      transition: background 0.15s;
+    }
+    a.nav-btn:hover { background: var(--btn-hover); }
+
+    .stats-row {
+      display: grid;
+      grid-template-columns: repeat(2, 1fr);
+      gap: 10px;
+    }
+    @media (min-width: 768px) {
+      .stats-row {
+        grid-template-columns: repeat(5, 1fr);
+      }
+    }
+
+    .card {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 10px 14px;
+    }
+
+    .card-label {
+      font-size: 11px;
+      color: var(--muted);
+      margin-bottom: 4px;
+    }
+
+    .card-value {
+      font-size: 18px;
+      font-weight: 600;
+      font-variant-numeric: tabular-nums;
+    }
+    .card-value.green { color: var(--green); }
+    .card-value.yellow { color: var(--yellow); }
+    .card-value.accent { color: var(--accent); }
+
+    .main-grid {
+      display: grid;
+      grid-template-columns: 1fr;
+      gap: 16px;
+    }
+    @media (min-width: 992px) {
+      .main-grid {
+        grid-template-columns: 320px 1fr;
+      }
+    }
+
+    .sidebar {
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+
+    .section-title {
+      font-size: 13px;
+      font-weight: 600;
+      color: var(--text);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      margin-bottom: 8px;
+    }
+
+    .runs-list {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      max-height: 520px;
+      overflow-y: auto;
+    }
+
+    .run-item {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 8px 10px;
+      cursor: pointer;
+      transition: border-color 0.15s, background 0.15s;
+    }
+    .run-item:hover { background: var(--panel-hover); border-color: var(--muted); }
+    .run-item.active { border-color: var(--accent); background: #1f242c; }
+
+    .run-item-header {
+      display: flex;
+      justify-content: space-between;
+      align-items: baseline;
+      margin-bottom: 3px;
+    }
+
+    .run-item-title {
+      font-weight: 600;
+      font-size: 12px;
+      color: var(--text);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      max-width: 190px;
+    }
+
+    .run-item-time {
+      font-size: 10px;
+      color: var(--muted);
+    }
+
+    .badge {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 10px;
+      padding: 1px 6px;
+      border-radius: 999px;
+      border: 1px solid var(--border);
+      background: #21262d;
+      color: var(--muted);
+    }
+    .badge.running { border-color: rgba(88,166,255,0.4); color: var(--accent); }
+    .badge.done { border-color: rgba(63,185,80,0.4); color: var(--green); }
+    .badge.failed { border-color: rgba(248,81,73,0.4); color: var(--red); }
+    .badge.canceled { border-color: rgba(210,153,34,0.4); color: var(--yellow); }
+
+    .content-area {
+      display: flex;
+      flex-direction: column;
+      gap: 16px;
+    }
+
+    .panel {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 14px;
+    }
+
+    .form-row {
+      display: grid;
+      grid-template-columns: repeat(2, 1fr);
+      gap: 10px;
+      margin-bottom: 10px;
+    }
+    @media (min-width: 600px) {
+      .form-row.three {
+        grid-template-columns: repeat(3, 1fr);
+      }
+    }
+
+    .field {
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
+      margin-bottom: 10px;
+    }
+
+    label {
+      font-weight: 600;
+      font-size: 11px;
+      color: var(--muted);
+      text-transform: uppercase;
+      letter-spacing: 0.03em;
+    }
+
+    input[type="text"], input[type="number"], select, textarea {
+      width: 100%;
+      background: var(--bg);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 7px 10px;
+      font-size: 12px;
+      outline: none;
+      font-family: inherit;
+    }
+    input:focus, select:focus, textarea:focus {
+      border-color: var(--accent);
+    }
+
+    textarea {
+      min-height: 80px;
+      resize: vertical;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 12px;
+    }
+
+    .actions {
+      display: flex;
+      gap: 8px;
+      flex-wrap: wrap;
+      margin-top: 4px;
+    }
+
+    button {
+      appearance: none;
+      background: var(--btn-bg);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 7px 12px;
+      font-size: 12px;
+      font-weight: 500;
+      cursor: pointer;
+      transition: background 0.15s, border-color 0.15s;
+    }
+    button:hover:not(:disabled) { background: var(--btn-hover); border-color: var(--muted); }
+    button:disabled { opacity: 0.5; cursor: not-allowed; }
+    button.primary { background: #1f6feb; border-color: #388bfd; color: #fff; }
+    button.primary:hover:not(:disabled) { background: #388bfd; }
+    button.danger { background: #21262d; border-color: rgba(248,81,73,0.5); color: var(--red); }
+    button.danger:hover:not(:disabled) { background: rgba(248,81,73,0.15); }
+
+    .agents-grid {
+      display: grid;
+      grid-template-columns: 1fr;
+      gap: 12px;
+    }
+    @media (min-width: 768px) {
+      .agents-grid {
+        grid-template-columns: repeat(2, 1fr);
+      }
+    }
+
+    .agent-card {
+      background: var(--bg);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+
+    .agent-header {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+    }
+
+    .agent-title {
+      font-weight: 600;
+      font-size: 13px;
+      display: flex;
+      gap: 6px;
+      align-items: center;
+    }
+
+    .agent-meta {
+      font-size: 11px;
+      color: var(--muted);
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    }
+
+    .agent-output {
+      background: #161b22;
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 8px 10px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 11px;
+      white-space: pre-wrap;
+      word-break: break-word;
+      max-height: 220px;
+      overflow-y: auto;
+      color: #e6edf3;
+      line-height: 1.4;
+    }
+
+    .agent-error {
+      background: rgba(248,81,73,0.1);
+      border: 1px solid rgba(248,81,73,0.3);
+      color: var(--red);
+      padding: 6px 8px;
+      border-radius: 6px;
+      font-size: 11px;
+      word-break: break-word;
+    }
+
+    .follow-up-box {
+      display: flex;
+      gap: 6px;
+      margin-top: 4px;
+    }
+    .follow-up-box input {
+      flex: 1;
+      padding: 5px 8px;
+      font-size: 11px;
+    }
+
+    details summary {
+      cursor: pointer;
+      font-weight: 600;
+      color: var(--accent);
+      font-size: 12px;
+      user-select: none;
+    }
+
+    pre.code-block {
+      background: var(--bg);
+      border: 1px solid var(--border);
+      padding: 10px;
+      border-radius: 6px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 11px;
+      overflow-x: auto;
+      margin: 6px 0 0 0;
+      color: #7ee787;
+    }
+
+    .toast {
+      position: fixed;
+      bottom: 16px;
+      right: 16px;
+      background: var(--panel);
+      border: 1px solid var(--border);
+      color: var(--text);
+      padding: 8px 12px;
+      border-radius: 6px;
+      font-size: 12px;
+      box-shadow: 0 4px 12px rgba(0,0,0,0.3);
+      display: none;
+      z-index: 1000;
+    }
+    .toast.show { display: block; }
+    .toast.ok { border-color: rgba(63,185,80,0.5); color: var(--green); }
+    .toast.err { border-color: rgba(248,81,73,0.5); color: var(--red); }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <header>
+      <div class="brand">
+        <span id="sse-dot" class="dot disconnected" title="SSE Status"></span>
+        <span>gemini-router / orchestrator</span>
+      </div>
+      <div class="nav-links">
+        <span class="badge" id="keys-badge">Ключи: ...</span>
+        <a href="/" class="nav-btn">← Дашборд пула</a>
+      </div>
+    </header>
+
+    <div class="stats-row">
+      <div class="card">
+        <div class="card-label">Свободно ключей</div>
+        <div class="card-value green" id="stat-free">0</div>
+      </div>
+      <div class="card">
+        <div class="card-label">Живые ключи</div>
+        <div class="card-value" id="stat-live">0</div>
+      </div>
+      <div class="card">
+        <div class="card-label">Заняты агентами</div>
+        <div class="card-value accent" id="stat-reserved">0</div>
+      </div>
+      <div class="card">
+        <div class="card-label">Всего ключей</div>
+        <div class="card-value" id="stat-total">0</div>
+      </div>
+      <div class="card">
+        <div class="card-label">Активных прогонов</div>
+        <div class="card-value yellow" id="stat-runs">0</div>
+      </div>
+    </div>
+
+    <div class="main-grid">
+      <!-- Sidebar: Runs List -->
+      <div class="sidebar">
+        <div class="panel" style="padding: 10px;">
+          <div class="section-title">
+            <span>История прогонов</span>
+            <button onclick="loadRuns()" style="padding: 2px 6px; font-size: 10px;">Обновить</button>
+          </div>
+          <div id="runs-list" class="runs-list">
+            <div style="color: var(--muted); font-size: 11px; padding: 10px; text-align: center;">Нет прогонов</div>
+          </div>
+        </div>
+
+        <details class="panel" style="padding: 10px;">
+          <summary>API шпаргалка (curl)</summary>
+          <p style="font-size: 11px; color: var(--muted); margin: 6px 0;">Запуск с ожиданием (wait=true):</p>
+          <pre class="code-block">curl -s -X POST http://127.0.0.1:4000/api/orchestrator/runs?wait=true \
+  -H "Content-Type: application/json" \
+  -d '{"count":2,"model":"gemini-3.6-flash","prompt":"Привет"}'</pre>
+          <p style="font-size: 11px; color: var(--muted); margin: 8px 0 6px 0;">Follow-up агенту:</p>
+          <pre class="code-block">curl -s -X POST http://127.0.0.1:4000/api/orchestrator/runs/RUN_ID/agents/agent-1/message?wait=true \
+  -H "Content-Type: application/json" \
+  -d '{"prompt":"Уточни детали"}'</pre>
+        </details>
+      </div>
+
+      <!-- Content Area -->
+      <div class="content-area">
+        <!-- New Run Panel -->
+        <div class="panel">
+          <div class="section-title"><span>🚀 Запуск параллельных агентов</span></div>
+          <div class="form-row three">
+            <div class="field">
+              <label>Название прогона</label>
+              <input type="text" id="run-title" placeholder="Напр. Аудит кода" />
+            </div>
+            <div class="field">
+              <label>Кол-во агентов (Count)</label>
+              <input type="number" id="run-count" value="3" min="1" max="50" />
+            </div>
+            <div class="field">
+              <label>Модель по умолчанию</label>
+              <select id="run-model">
+                <option value="gemini-3.6-flash">gemini-3.6-flash</option>
+              </select>
+            </div>
+          </div>
+          <div class="field">
+            <label>Общий промпт / задание (или для каждого агента через запятую / строки)</label>
+            <textarea id="run-prompt" placeholder="Опиши задачу для агентов..."></textarea>
+          </div>
+          <div class="field">
+            <label>Системная инструкция (System Prompt, опционально)</label>
+            <input type="text" id="run-system" placeholder="Ты — эксперт-архитектор..." />
+          </div>
+          <div class="actions">
+            <button class="primary" id="btn-launch" onclick="launchRun()">Запустить параллельно</button>
+            <button class="danger" id="btn-cancel-all" onclick="cancelCurrentRun()" disabled>Стоп весь прогон</button>
+          </div>
+        </div>
+
+        <!-- Active Run Details & Agents Grid -->
+        <div class="panel" style="min-height: 380px;">
+          <div class="section-title">
+            <span id="current-run-header">Выберите прогон или запустите новый</span>
+            <span id="current-run-status" class="badge">idle</span>
+          </div>
+          <div id="agents-grid" class="agents-grid">
+            <div style="color: var(--muted); font-size: 12px; padding: 24px; text-align: center; grid-column: 1 / -1;">
+              Здесь появится сетка запущенных агентов и их живой вывод в реальном времени.
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div id="toast" class="toast"></div>
+
+  <script>
+    let availableModels = [];
+    let runsList = [];
+    let currentRunID = null;
+    let currentRunData = null;
+    let sseSource = null;
+
+    const elDot = document.getElementById('sse-dot');
+    const elKeysBadge = document.getElementById('keys-badge');
+    const elStatFree = document.getElementById('stat-free');
+    const elStatLive = document.getElementById('stat-live');
+    const elStatReserved = document.getElementById('stat-reserved');
+    const elStatTotal = document.getElementById('stat-total');
+    const elStatRuns = document.getElementById('stat-runs');
+    const elRunsList = document.getElementById('runs-list');
+    const elRunModel = document.getElementById('run-model');
+    const elRunTitle = document.getElementById('run-title');
+    const elRunCount = document.getElementById('run-count');
+    const elRunPrompt = document.getElementById('run-prompt');
+    const elRunSystem = document.getElementById('run-system');
+    const elCurrentHeader = document.getElementById('current-run-header');
+    const elCurrentStatus = document.getElementById('current-run-status');
+    const elAgentsGrid = document.getElementById('agents-grid');
+    const elToast = document.getElementById('toast');
+
+    function showToast(msg, type = 'info') {
+      elToast.textContent = msg;
+      elToast.className = 'toast show ' + type;
+      setTimeout(() => elToast.classList.remove('show'), 5000);
+    }
+
+    async function fetchModels() {
+      try {
+        const res = await fetch('/api/orchestrator/models');
+        if (!res.ok) return;
+        const data = await res.json();
+        availableModels = data.models || [];
+        elKeysBadge.textContent = `Ключей: ${data.free_keys} своб. / ${data.live_keys} жив.`;
+        elStatFree.textContent = data.free_keys;
+        elStatLive.textContent = data.live_keys;
+        elStatReserved.textContent = data.reserved_keys;
+        elStatTotal.textContent = data.total_keys;
+
+        // Populate model select
+        const cur = elRunModel.value;
+        elRunModel.innerHTML = '';
+        availableModels.forEach(m => {
+          const opt = document.createElement('option');
+          opt.value = m;
+          opt.textContent = m;
+          if (m === cur) opt.selected = true;
+          elRunModel.appendChild(opt);
+        });
+      } catch (_) {}
+    }
+
+    async function loadRuns() {
+      try {
+        const res = await fetch('/api/orchestrator/runs');
+        if (!res.ok) return;
+        const data = await res.json();
+        runsList = data.runs || [];
+        elStatRuns.textContent = runsList.filter(r => r.status === 'running').length;
+        renderRunsList();
+        if (!currentRunID && runsList.length > 0) {
+          selectRun(runsList[0].id);
+        } else if (currentRunID) {
+          // Refresh current run details
+          fetchRunDetails(currentRunID, false);
+        }
+      } catch (_) {}
+    }
+
+    function renderRunsList() {
+      if (runsList.length === 0) {
+        elRunsList.innerHTML = '<div style="color: var(--muted); font-size: 11px; padding: 10px; text-align: center;">Нет прогонов</div>';
+        return;
+      }
+      elRunsList.innerHTML = runsList.map(r => `
+        <div class="run-item ${r.id === currentRunID ? 'active' : ''}" onclick="selectRun('${r.id}')">
+          <div class="run-item-header">
+            <span class="run-item-title" title="${escapeHtml(r.title)}">${escapeHtml(r.title)}</span>
+            <span class="badge ${r.status}">${r.status}</span>
+          </div>
+          <div class="run-item-time">Агентов: ${r.done_agents}/${r.total_agents} · ${formatTime(r.created_at)}</div>
+        </div>
+      `).join('');
+    }
+
+    async function selectRun(runID) {
+      currentRunID = runID;
+      renderRunsList();
+      await fetchRunDetails(runID, true);
+    }
+
+    async function fetchRunDetails(runID, showFeedback = false) {
+      try {
+        const res = await fetch(`/api/orchestrator/runs/${runID}`);
+        if (!res.ok) {
+          if (showFeedback) showToast('Не удалось загрузить прогон', 'err');
+          return;
+        }
+        currentRunData = await res.json();
+        renderCurrentRun();
+      } catch (e) {
+        if (showFeedback) showToast('Ошибка сети: ' + e.message, 'err');
+      }
+    }
+
+    function renderCurrentRun() {
+      if (!currentRunData) return;
+      elCurrentHeader.textContent = `${currentRunData.title} (${currentRunData.id})`;
+      elCurrentStatus.textContent = currentRunData.status;
+      elCurrentStatus.className = 'badge ' + currentRunData.status;
+
+      const activeAny = currentRunData.status === 'running';
+      document.getElementById('btn-cancel-all').disabled = !activeAny;
+
+      if (!currentRunData.agents || currentRunData.agents.length === 0) {
+        elAgentsGrid.innerHTML = '<div style="color: var(--muted); font-size: 12px; padding: 24px; text-align: center; grid-column: 1 / -1;">Нет агентов в этом прогоне</div>';
+        return;
+      }
+
+      elAgentsGrid.innerHTML = currentRunData.agents.map(ag => {
+        const slotDesc = ag.slot_index >= 0 ? `slot #${ag.slot_index} (${ag.masked_key || '***'})` : 'ожидание слота';
+        const proxyDesc = ag.proxy ? ` · proxy: ${ag.proxy}` : '';
+        const durDesc = ` · ${(ag.duration_ms / 1000).toFixed(1)}s`;
+        const attemptsDesc = ag.attempts > 1 ? ` · попыток: ${ag.attempts}` : '';
+        const isActive = ag.status === 'running' || ag.status === 'queued' || ag.status === 'waiting_key';
+
+        return `
+          <div class="agent-card" id="agent-card-${ag.id}">
+            <div class="agent-header">
+              <div class="agent-title">
+                <span>${escapeHtml(ag.role || ag.id)}</span>
+                <span class="badge ${ag.status}">${ag.status}</span>
+              </div>
+              <div class="actions" style="gap: 4px;">
+                ${isActive ? `<button class="danger" style="padding: 2px 6px; font-size: 10px;" onclick="cancelAgent('${ag.id}')">Стоп</button>` : ''}
+                <button style="padding: 2px 6px; font-size: 10px;" onclick="retryAgentModal('${ag.id}', '${ag.model}')">Retry</button>
+                <button style="padding: 2px 6px; font-size: 10px;" onclick="copyAgentOutput('${ag.id}')">Copy</button>
+              </div>
+            </div>
+            <div class="agent-meta">
+              🤖 ${escapeHtml(ag.model)} · 🔑 ${slotDesc}${proxyDesc}${durDesc}${attemptsDesc}
+            </div>
+            <div style="font-size: 11px; color: var(--muted); background: var(--panel); padding: 5px 8px; border-radius: 4px;">
+              <b>Промпт:</b> ${escapeHtml(ag.prompt)}
+            </div>
+            ${ag.error ? `<div class="agent-error">Ошибка: ${escapeHtml(ag.error)}</div>` : ''}
+            <div class="agent-output" id="agent-output-${ag.id}">${escapeHtml(ag.output || '')}</div>
+            <div class="follow-up-box">
+              <input type="text" id="follow-input-${ag.id}" placeholder="Follow-up уточнение агенту..." onkeydown="if(event.key==='Enter') sendFollowUp('${ag.id}')" />
+              <button class="primary" style="padding: 4px 8px; font-size: 11px;" onclick="sendFollowUp('${ag.id}')">Отправить</button>
+            </div>
+          </div>
+        `;
+      }).join('');
+    }
+
+    async function launchRun() {
+      const title = elRunTitle.value.trim();
+      const count = parseInt(elRunCount.value) || 1;
+      const model = elRunModel.value;
+      const prompt = elRunPrompt.value.trim();
+      const system = elRunSystem.value.trim();
+
+      if (!prompt) {
+        showToast('Введите промпт для запуска агентов', 'err');
+        elRunPrompt.focus();
+        return;
+      }
+
+      const btn = document.getElementById('btn-launch');
+      btn.disabled = true;
+      btn.textContent = 'Запуск...';
+
+      try {
+        const res = await fetch('/api/orchestrator/runs', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            title: title || undefined,
+            count: count,
+            model: model,
+            prompt: prompt,
+            system: system || undefined
+          })
+        });
+        const data = await res.json();
+        if (!res.ok) {
+          showToast(data.error || 'Ошибка запуска прогона', 'err');
+          return;
+        }
+        showToast(`Прогон запущен (${data.agents.length} агентов)`, 'ok');
+        await loadRuns();
+        selectRun(data.id);
+        elRunPrompt.value = '';
+      } catch (e) {
+        showToast('Ошибка сети: ' + e.message, 'err');
+      } finally {
+        btn.disabled = false;
+        btn.textContent = 'Запуск параллельно';
+      }
+    }
+
+    async function cancelCurrentRun() {
+      if (!currentRunID) return;
+      try {
+        const res = await fetch(`/api/orchestrator/runs/${currentRunID}/cancel`, { method: 'POST' });
+        if (res.ok) {
+          showToast('Прогон отменён', 'info');
+          await loadRuns();
+        }
+      } catch (e) {
+        showToast('Ошибка: ' + e.message, 'err');
+      }
+    }
+
+    async function cancelAgent(agentID) {
+      if (!currentRunID) return;
+      try {
+        const res = await fetch(`/api/orchestrator/runs/${currentRunID}/agents/${agentID}/cancel`, { method: 'POST' });
+        if (res.ok) {
+          showToast(`Агент ${agentID} остановлен`, 'info');
+          await fetchRunDetails(currentRunID, false);
+        }
+      } catch (e) {
+        showToast('Ошибка: ' + e.message, 'err');
+      }
+    }
+
+    async function retryAgentModal(agentID, currentModel) {
+      if (!currentRunID) return;
+      const newModel = prompt(`Перезапуск агента ${agentID}. Введите новую модель или оставьте прежнюю:`, currentModel);
+      if (newModel === null) return;
+
+      try {
+        const res = await fetch(`/api/orchestrator/runs/${currentRunID}/agents/${agentID}/retry`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ model: newModel.trim() || currentModel })
+        });
+        if (res.ok) {
+          showToast(`Агент ${agentID} перезапущен`, 'ok');
+          await fetchRunDetails(currentRunID, false);
+        } else {
+          const d = await res.json();
+          showToast(d.error || 'Не удалось перезапустить агента', 'err');
+        }
+      } catch (e) {
+        showToast('Ошибка: ' + e.message, 'err');
+      }
+    }
+
+    async function sendFollowUp(agentID) {
+      if (!currentRunID) return;
+      const input = document.getElementById(`follow-input-${agentID}`);
+      if (!input) return;
+      const promptText = input.value.trim();
+      if (!promptText) return;
+
+      input.disabled = true;
+      try {
+        const res = await fetch(`/api/orchestrator/runs/${currentRunID}/agents/${agentID}/message`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ prompt: promptText })
+        });
+        if (res.ok) {
+          input.value = '';
+          showToast(`Follow-up отправлен агенту ${agentID}`, 'ok');
+          await fetchRunDetails(currentRunID, false);
+        } else {
+          const d = await res.json();
+          showToast(d.error || 'Ошибка отправки message', 'err');
+        }
+      } catch (e) {
+        showToast('Ошибка: ' + e.message, 'err');
+      } finally {
+        input.disabled = false;
+      }
+    }
+
+    function copyAgentOutput(agentID) {
+      const el = document.getElementById(`agent-output-${agentID}`);
+      if (!el) return;
+      navigator.clipboard.writeText(el.textContent).then(() => {
+        showToast('Вывод агента скопирован в буфер обмена', 'ok');
+      }).catch(() => {
+        showToast('Не удалось скопировать', 'err');
+      });
+    }
+
+    function connectSSE() {
+      if (sseSource) {
+        sseSource.close();
+      }
+
+      sseSource = new EventSource('/api/orchestrator/events');
+
+      sseSource.addEventListener('open', () => {
+        elDot.className = 'dot connected';
+        elDot.title = 'SSE Connected';
+      });
+
+      sseSource.addEventListener('error', () => {
+        elDot.className = 'dot disconnected';
+        elDot.title = 'SSE Disconnected, reconnecting...';
+      });
+
+      const handleEvent = (e) => {
+        try {
+          const ev = JSON.parse(e.data);
+          fetchModels();
+          loadRuns();
+
+          if (ev.run_id && ev.run_id === currentRunID) {
+            if (ev.type === 'agent_chunk') {
+              const outEl = document.getElementById(`agent-output-${ev.agent_id}`);
+              if (outEl) {
+                outEl.textContent += (ev.chunk || '');
+                outEl.scrollTop = outEl.scrollHeight;
+              }
+            } else {
+              fetchRunDetails(currentRunID, false);
+            }
+          }
+        } catch (_) {}
+      };
+
+      ['run_created', 'agent_status', 'agent_chunk', 'run_finished'].forEach(type => {
+        sseSource.addEventListener(type, handleEvent);
+      });
+    }
+
+    function formatTime(isoStr) {
+      if (!isoStr) return '';
+      const d = new Date(isoStr);
+      return d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+    }
+
+    function escapeHtml(str) {
+      if (!str) return '';
+      return str.replace(/&/g, '&amp;')
+                .replace(/</g, '&lt;')
+                .replace(/>/g, '&gt;')
+                .replace(/"/g, '&quot;')
+                .replace(/'/g, '&#039;');
+    }
+
+    // Init
+    fetchModels();
+    loadRuns();
+    connectSSE();
+    setInterval(fetchModels, 5000);
+  </script>
+</body>
+</html>

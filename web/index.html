@@ -1,0 +1,630 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>gemini-router</title>
+  <style>
+    :root {
+      --bg: #0d1117;
+      --panel: #161b22;
+      --border: #30363d;
+      --text: #e6edf3;
+      --muted: #8b949e;
+      --accent: #58a6ff;
+      --green: #3fb950;
+      --yellow: #d29922;
+      --red: #f85149;
+      --btn-bg: #21262d;
+      --btn-hover: #30363d;
+    }
+
+    * { box-sizing: border-box; }
+
+    body {
+      margin: 0;
+      padding: 16px;
+      background: var(--bg);
+      color: var(--text);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+      font-size: 13px;
+      line-height: 1.45;
+    }
+
+    .container {
+      max-width: 720px;
+      margin: 0 auto;
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+    }
+
+    header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding-bottom: 10px;
+      border-bottom: 1px solid var(--border);
+    }
+
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      font-size: 16px;
+      font-weight: 600;
+      letter-spacing: -0.01em;
+    }
+
+    .dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      background: var(--green);
+      box-shadow: 0 0 8px var(--green);
+    }
+
+    .badge {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 11px;
+      color: var(--muted);
+      background: var(--panel);
+      border: 1px solid var(--border);
+      padding: 2px 8px;
+      border-radius: 999px;
+    }
+
+    .stats-grid {
+      display: grid;
+      grid-template-columns: repeat(2, 1fr);
+      gap: 10px;
+    }
+
+    @media (min-width: 600px) {
+      .stats-grid {
+        grid-template-columns: repeat(5, 1fr);
+      }
+    }
+
+    .card-value.green { color: var(--green); }
+    .card-value.yellow { color: var(--yellow); }
+    .card-value.red { color: var(--red); }
+    .card-value.cyan { color: #39c5cf; }
+
+    .slots-panel {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 10px 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+
+    .slots-header {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+
+    .slots-table-wrap {
+      overflow-x: auto;
+    }
+
+    .slots-table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 12px;
+    }
+
+    .slots-table th, .slots-table td {
+      text-align: left;
+      padding: 6px 8px;
+      border-top: 1px solid var(--border);
+      vertical-align: middle;
+    }
+
+    .slots-table th {
+      border-top: none;
+      color: var(--muted);
+      font-size: 11px;
+      font-weight: 600;
+    }
+
+    .mono {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 11px;
+    }
+
+    .status-pill {
+      display: inline-block;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 11px;
+      padding: 2px 7px;
+      border-radius: 999px;
+      border: 1px solid var(--border);
+      white-space: nowrap;
+    }
+    .status-pill.alive { color: var(--green); border-color: rgba(63,185,80,0.45); background: rgba(63,185,80,0.08); }
+    .status-pill.leased { color: #39c5cf; border-color: rgba(57,197,207,0.5); background: rgba(57,197,207,0.1); }
+    .status-pill.in_use { color: var(--accent); border-color: rgba(88,166,255,0.5); background: rgba(88,166,255,0.12); }
+    .status-pill.reserved { color: #bc8cff; border-color: rgba(188,140,255,0.5); background: rgba(188,140,255,0.1); }
+    .status-pill.cooldown, .status-pill.daily_blocked { color: var(--yellow); border-color: rgba(210,153,34,0.5); background: rgba(210,153,34,0.1); }
+    .status-pill.dead { color: var(--red); border-color: rgba(248,81,73,0.5); background: rgba(248,81,73,0.1); }
+
+    .btn-sm {
+      padding: 3px 8px;
+      font-size: 11px;
+      border-radius: 6px;
+    }
+
+    .card {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 10px 12px;
+    }
+
+    .card-label {
+      font-size: 11px;
+      color: var(--muted);
+      margin-bottom: 4px;
+    }
+
+    .card-value {
+      font-size: 20px;
+      font-weight: 600;
+      font-variant-numeric: tabular-nums;
+    }
+
+    .card-value.green { color: var(--green); }
+    .card-value.yellow { color: var(--yellow); }
+    .card-value.red { color: var(--red); }
+
+    .field {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+
+    .field-header {
+      display: flex;
+      justify-content: space-between;
+      align-items: baseline;
+    }
+
+    label {
+      font-weight: 600;
+      font-size: 12px;
+      color: var(--text);
+    }
+
+    .hint {
+      font-size: 11px;
+      color: var(--muted);
+    }
+
+    textarea {
+      width: 100%;
+      min-height: 115px;
+      resize: vertical;
+      background: var(--panel);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 10px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 12px;
+      line-height: 1.4;
+      outline: none;
+    }
+
+    textarea:focus {
+      border-color: var(--accent);
+    }
+
+    .actions {
+      display: grid;
+      grid-template-columns: repeat(2, 1fr);
+      gap: 8px;
+    }
+
+    button {
+      appearance: none;
+      background: var(--btn-bg);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 9px 12px;
+      font-size: 12px;
+      font-weight: 500;
+      cursor: pointer;
+      transition: background 0.15s ease, border-color 0.15s ease, opacity 0.15s ease;
+    }
+
+    button:hover:not(:disabled) {
+      background: var(--btn-hover);
+      border-color: #8b949e;
+    }
+
+    button:disabled {
+      opacity: 0.55;
+      cursor: not-allowed;
+    }
+
+    button.primary {
+      background: #1f6feb;
+      border-color: #388bfd;
+      color: #ffffff;
+    }
+
+    button.primary:hover:not(:disabled) {
+      background: #388bfd;
+    }
+
+    .toast {
+      display: none;
+      padding: 9px 12px;
+      border-radius: 8px;
+      font-size: 12px;
+      border: 1px solid var(--border);
+      background: var(--panel);
+    }
+
+    .toast.show { display: block; }
+    .toast.ok { border-color: rgba(63, 185, 80, 0.5); color: var(--green); }
+    .toast.err { border-color: rgba(248, 81, 73, 0.5); color: var(--red); }
+    .toast.info { border-color: rgba(88, 166, 255, 0.5); color: var(--accent); }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <header>
+      <div class="brand">
+        <span class="dot"></span>
+        <span>gemini-router</span>
+      </div>
+      <span class="badge">http://127.0.0.1:4000</span>
+    </header>
+
+    <div class="stats-grid">
+      <div class="card">
+        <div class="card-label">Живые ключи</div>
+        <div class="card-value green" id="stat-live">0 / 0</div>
+      </div>
+      <div class="card">
+        <div class="card-label">Заняты агентами (Lease)</div>
+        <div class="card-value cyan" id="stat-leased">0</div>
+      </div>
+      <div class="card">
+        <div class="card-label">Активные прокси</div>
+        <div class="card-value" id="stat-proxies">0</div>
+      </div>
+      <div class="card">
+        <div class="card-label">Всего запросов</div>
+        <div class="card-value" id="stat-requests">0</div>
+      </div>
+      <div class="card">
+        <div class="card-label">Бан на сутки</div>
+        <div class="card-value yellow" id="stat-daily">0</div>
+      </div>
+    </div>
+
+    <div class="slots-panel">
+      <div class="slots-header">
+        <div>
+          <strong>Слоты и брони сессий</strong>
+          <span class="hint" id="lease-ttl-hint" style="margin-left:6px;">TTL: 10m</span>
+        </div>
+        <button class="btn-sm" id="btn-release-all">Сбросить брони</button>
+      </div>
+      <div class="slots-table-wrap">
+        <table class="slots-table">
+          <thead>
+            <tr>
+              <th>#</th>
+              <th>Ключ</th>
+              <th>Статус</th>
+              <th>Сессия / Метка</th>
+              <th>TTL</th>
+              <th></th>
+            </tr>
+          </thead>
+          <tbody id="slots-tbody">
+            <tr><td colspan="6" class="hint">Загрузка...</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+
+    <div id="toast" class="toast"></div>
+
+    <div class="field">
+      <div class="field-header">
+        <label for="keys-input">Ключи Gemini API (keys.txt)</label>
+        <span class="hint">по одному в строке, # игнорируется</span>
+      </div>
+      <textarea id="keys-input" spellcheck="false" placeholder="AIzaSy..."></textarea>
+    </div>
+
+    <div class="field">
+      <div class="field-header">
+        <label for="proxies-input">Прокси (proxies.txt)</label>
+        <span class="hint">http://, https://, socks5:// (Sticky IP)</span>
+      </div>
+      <textarea id="proxies-input" spellcheck="false" placeholder="socks5://user:pass@127.0.0.1:1080"></textarea>
+    </div>
+
+    <div class="actions">
+      <button class="primary" id="btn-save">Сохранить пул</button>
+      <button id="btn-check">Проверить все ключи</button>
+      <button id="btn-zed">Подключить Zed в 1 клик</button>
+      <button id="btn-copy">Скопировать конфиг OpenAI</button>
+      <a href="/orchestrator" class="primary" style="display:inline-flex;align-items:center;justify-content:center;text-decoration:none;background:#238636;border-color:#2ea043;color:#ffffff;border-radius:8px;padding:9px 12px;font-size:12px;font-weight:500;">🚀 Оркестратор агентов</a>
+    </div>
+    <div class="hint" style="text-align:center;">
+      Модели: gemini-helium, gemini-4-hydrogen, gemini-3.8-flash, gemini-3.6-flash, gemini-3-flash-preview, gemini-3.5-flash-lite
+    </div>
+  </div>
+
+  <script>
+    const elLive = document.getElementById('stat-live');
+    const elLeased = document.getElementById('stat-leased');
+    const elProxies = document.getElementById('stat-proxies');
+    const elRequests = document.getElementById('stat-requests');
+    const elDaily = document.getElementById('stat-daily');
+    const elLeaseTTL = document.getElementById('lease-ttl-hint');
+    const elSlotsTbody = document.getElementById('slots-tbody');
+    const btnReleaseAll = document.getElementById('btn-release-all');
+    const elKeys = document.getElementById('keys-input');
+    const elProxiesInput = document.getElementById('proxies-input');
+    const elToast = document.getElementById('toast');
+
+    const btnSave = document.getElementById('btn-save');
+    const btnCheck = document.getElementById('btn-check');
+    const btnZed = document.getElementById('btn-zed');
+    const btnCopy = document.getElementById('btn-copy');
+
+    let toastTimer = null;
+    function showToast(msg, type = 'info') {
+      elToast.textContent = msg;
+      elToast.className = 'toast show ' + type;
+      clearTimeout(toastTimer);
+      toastTimer = setTimeout(() => {
+        elToast.classList.remove('show');
+      }, 6000);
+    }
+
+    function formatRemaining(sec) {
+      if (!sec || sec <= 0) return '';
+      const m = Math.floor(sec / 60);
+      const s = sec % 60;
+      return `${m}:${String(s).padStart(2, '0')}`;
+    }
+
+    function renderSlots(slots) {
+      elSlotsTbody.replaceChildren();
+      if (!Array.isArray(slots) || slots.length === 0) {
+        const tr = document.createElement('tr');
+        const td = document.createElement('td');
+        td.colSpan = 6;
+        td.className = 'hint';
+        td.textContent = 'Нет ключей в пуле';
+        tr.appendChild(td);
+        elSlotsTbody.appendChild(tr);
+        return;
+      }
+
+      for (const s of slots) {
+        const tr = document.createElement('tr');
+
+        const tdIdx = document.createElement('td');
+        tdIdx.className = 'mono';
+        tdIdx.textContent = `#${s.index}`;
+        tr.appendChild(tdIdx);
+
+        const tdKey = document.createElement('td');
+        tdKey.className = 'mono';
+        tdKey.textContent = s.masked_key || '***';
+        tr.appendChild(tdKey);
+
+        const tdStatus = document.createElement('td');
+        const pill = document.createElement('span');
+        pill.className = `status-pill ${s.status || 'alive'}`;
+        if (s.status === 'leased' && s.session_id) {
+          pill.textContent = `ЗАНЯТ · ${s.session_id}`;
+        } else if (s.status === 'in_use' && s.session_id) {
+          pill.textContent = `В РАБОТЕ · ${s.session_id}`;
+        } else if (s.status === 'reserved') {
+          pill.textContent = 'ОРКЕСТРАТОР';
+        } else if (s.status === 'daily_blocked') {
+          pill.textContent = 'БАН 24ч';
+        } else if (s.status === 'cooldown') {
+          pill.textContent = 'КУЛДАУН';
+        } else if (s.status === 'dead') {
+          pill.textContent = 'МЁРТВ';
+        } else if (s.status === 'in_use') {
+          pill.textContent = 'В РАБОТЕ';
+        } else {
+          pill.textContent = 'СВОБОДЕН';
+        }
+        tdStatus.appendChild(pill);
+        tr.appendChild(tdStatus);
+
+        const tdLabel = document.createElement('td');
+        tdLabel.className = 'hint';
+        tdLabel.textContent = s.session_label || s.reserved_by || s.last_error || '';
+        tr.appendChild(tdLabel);
+
+        const tdTTL = document.createElement('td');
+        tdTTL.className = 'mono';
+        tdTTL.textContent = s.lease_remaining_sec ? formatRemaining(s.lease_remaining_sec) : '';
+        tr.appendChild(tdTTL);
+
+        const tdAct = document.createElement('td');
+        if (s.session_id) {
+          const btn = document.createElement('button');
+          btn.className = 'btn-sm';
+          btn.textContent = 'Освободить';
+          btn.addEventListener('click', () => releaseLease({ slot_index: s.index }));
+          tdAct.appendChild(btn);
+        }
+        tr.appendChild(tdAct);
+
+        elSlotsTbody.appendChild(tr);
+      }
+    }
+
+    async function releaseLease(payload) {
+      try {
+        const res = await fetch('/api/sessions/release', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload || {})
+        });
+        const data = await res.json();
+        if (!res.ok) {
+          showToast(data.error || 'Не удалось сбросить бронь', 'err');
+          return;
+        }
+        showToast(`Освобождено броней: ${data.released}`, 'ok');
+        if (data.stats) applyStats(data.stats);
+        else loadStats();
+      } catch (e) {
+        showToast('Ошибка сети: ' + e.message, 'err');
+      }
+    }
+
+    function applyStats(data) {
+      elLive.textContent = `${data.live_keys} / ${data.total_keys}`;
+      elLeased.textContent = data.leased_keys || 0;
+      elProxies.textContent = data.active_proxies;
+      elRequests.textContent = data.total_requests;
+      elDaily.textContent = data.daily_blocked;
+      if (data.session_lease_ttl) {
+        elLeaseTTL.textContent = `TTL: ${data.session_lease_ttl}`;
+      }
+      renderSlots(data.slots);
+    }
+
+    async function loadStats() {
+      try {
+        const res = await fetch('/api/stats');
+        if (!res.ok) return;
+        const data = await res.json();
+        applyStats(data);
+      } catch (_) {}
+    }
+
+    btnReleaseAll.addEventListener('click', () => releaseLease({}));
+
+    async function loadPoolFiles() {
+      try {
+        const res = await fetch('/api/pool');
+        if (!res.ok) return;
+        const data = await res.json();
+        elKeys.value = data.keys || '';
+        elProxiesInput.value = data.proxies || '';
+      } catch (_) {
+        showToast('Не удалось загрузить keys.txt / proxies.txt', 'err');
+      }
+    }
+
+    btnSave.addEventListener('click', async () => {
+      btnSave.disabled = true;
+      try {
+        const res = await fetch('/api/pool', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            keys: elKeys.value,
+            proxies: elProxiesInput.value
+          })
+        });
+        const data = await res.json();
+        if (!res.ok) {
+          showToast(data.error || 'Ошибка сохранения пула', 'err');
+          return;
+        }
+        showToast(`Пул сохранён: ключей ${data.total_keys}, прокси ${data.active_proxies}`, 'ok');
+        loadStats();
+      } catch (e) {
+        showToast('Ошибка сети: ' + e.message, 'err');
+      } finally {
+        btnSave.disabled = false;
+      }
+    });
+
+    btnCheck.addEventListener('click', async () => {
+      btnCheck.disabled = true;
+      const orig = btnCheck.textContent;
+      btnCheck.textContent = 'Проверка...';
+      try {
+        const res = await fetch('/api/check', { method: 'POST' });
+        const data = await res.json();
+        if (!res.ok) {
+          showToast(data.error || 'Ошибка проверки ключей', 'err');
+          return;
+        }
+        let msg = `Проверка завершена (${data.total}): живых ${data.alive}, мёртвых ${data.dead}, 429 ${data.rate_limited}, ошибок ${data.errors}`;
+        if (data.first_error) {
+          msg += ` | Первая ошибка: ${data.first_error}`;
+        }
+        showToast(msg, data.alive > 0 ? 'ok' : 'err');
+        loadStats();
+      } catch (e) {
+        showToast('Ошибка проверки: ' + e.message, 'err');
+      } finally {
+        btnCheck.disabled = false;
+        btnCheck.textContent = orig;
+      }
+    });
+
+    btnZed.addEventListener('click', async () => {
+      btnZed.disabled = true;
+      try {
+        const res = await fetch('/api/zed', { method: 'POST' });
+        const data = await res.json();
+        if (!res.ok) {
+          showToast(data.error || 'Не удалось настроить Zed', 'err');
+          return;
+        }
+        showToast(`Zed настроен: ${data.config_path}`, 'ok');
+      } catch (e) {
+        showToast('Ошибка настройки Zed: ' + e.message, 'err');
+      } finally {
+        btnZed.disabled = false;
+      }
+    });
+
+    btnCopy.addEventListener('click', async () => {
+      const cfg = JSON.stringify({
+        base_url: 'http://127.0.0.1:4000/v1',
+        api_key: 'gemini-router',
+        model: 'gemini-3.6-flash',
+        available_models: [
+          'gemini-helium',
+          'gemini-4-hydrogen',
+          'gemini-3.8-flash',
+          'gemini-3.6-flash',
+          'gemini-3-flash-preview',
+          'gemini-3.5-flash-lite'
+        ]
+      }, null, 2);
+
+      try {
+        await navigator.clipboard.writeText(cfg);
+        showToast('Конфиг OpenAI (Base URL: http://127.0.0.1:4000/v1) скопирован', 'ok');
+      } catch (_) {
+        showToast('Base URL: http://127.0.0.1:4000/v1 | Key: gemini-router', 'info');
+      }
+    });
+
+    loadPoolFiles();
+    loadStats();
+    setInterval(loadStats, 3000);
+  </script>
+</body>
+</html>
