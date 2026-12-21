@@ -2,6 +2,7 @@ package proxy
 
 import (
 	"bytes"
+	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
@@ -38,10 +39,41 @@ func (h *Handler) ServeNative(w http.ResponseWriter, r *http.Request) {
 		targetURL += "?" + encoded
 	}
 
-	// Extract model name from path for logging
-	modelName := parseModelFromPath(r.URL.Path)
+	// Extract model name from path (and optional effort suffix like gemini-helium-high)
+	rawModel := parseModelFromPath(r.URL.Path)
+	cfg := h.GetRoutingConfig()
+	modelName := rawModel
+	parsedEffort := ""
+	if rawModel != "" {
+		base, eff := ParseModelAndEffort(rawModel)
+		modelName = base
+		parsedEffort = eff
+		if base != rawModel {
+			// Rewrite path to the canonical upstream model ID without the effort suffix.
+			rewritten := strings.Replace(r.URL.Path, "/models/"+rawModel, "/models/"+base, 1)
+			targetURL = geminiBaseURL + rewritten
+			if encoded := q.Encode(); encoded != "" {
+				targetURL += "?" + encoded
+			}
+		}
+	}
 	if modelName == "" {
-		modelName = "gemini-flash"
+		modelName = cfg.DefaultModel
+	}
+
+	effort := ResolveEffortFromHeader(r.Header)
+	overrideEffort := effort != ""
+	if effort == "" && parsedEffort != "" {
+		effort = parsedEffort
+		overrideEffort = true
+	}
+	if effort == "" {
+		effort = cfg.ReasoningEffort
+	}
+
+	clientHasThinking := !overrideEffort && hasExplicitThinkingConfig(bodyBytes)
+	if len(bodyBytes) > 0 && effort != "" && !clientHasThinking {
+		bodyBytes = ApplyReasoningToGeminiBody(bodyBytes, modelName, effort, overrideEffort)
 	}
 
 	hint := extractSessionHintFromGemini(r.Method, r.URL.Path, r.Header, bodyBytes)
@@ -56,6 +88,9 @@ func (h *Handler) ServeNative(w http.ResponseWriter, r *http.Request) {
 			return nil, err
 		}
 		copyRequestHeaders(req.Header, r.Header)
+		if effort != "" && !clientHasThinking {
+			req.Header.Set("X-Reasoning-Effort", effort)
+		}
 		req.Header.Set("x-goog-api-key", slot.Key)
 		return req, nil
 	})
@@ -70,6 +105,20 @@ func (h *Handler) ServeNative(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(resp.StatusCode)
 
 	streamBody(w, resp.Body)
+}
+
+func hasExplicitThinkingConfig(body []byte) bool {
+	if len(body) == 0 {
+		return false
+	}
+	var payload struct {
+		GenerationConfig map[string]json.RawMessage `json:"generationConfig"`
+	}
+	if err := json.Unmarshal(body, &payload); err != nil || payload.GenerationConfig == nil {
+		return false
+	}
+	raw, ok := payload.GenerationConfig["thinkingConfig"]
+	return ok && len(bytes.TrimSpace(raw)) > 0 && string(bytes.TrimSpace(raw)) != "null"
 }
 
 func streamBody(w http.ResponseWriter, src io.Reader) {

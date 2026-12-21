@@ -149,16 +149,36 @@ func (p *Pool) checkSingleSlot(parentCtx context.Context, s *Slot) SlotCheckDeta
 		p.MarkAlive(s)
 		detail.Result = "alive"
 	case resp.StatusCode == http.StatusTooManyRequests:
-		p.Handle429(s, body)
+		p.Handle429Ex(s, resp.Header, body)
+		p.mu.Lock()
+		lastErr := s.LastError
+		p.mu.Unlock()
 		detail.Result = "rate_limited"
-		detail.Message = "HTTP 429 rate limit"
-		log.Printf("[check] slot #%d (%s): HTTP 429: %s", s.Index, detail.MaskedKey, bodySnippet)
-	case resp.StatusCode == http.StatusBadRequest || resp.StatusCode == http.StatusForbidden:
+		detail.Message = lastErr
+	case resp.StatusCode == http.StatusForbidden:
 		msg := fmt.Sprintf("HTTP %d: %s", resp.StatusCode, bodySnippet)
 		p.MarkDead(s, msg)
 		detail.Result = "dead"
 		detail.Message = msg
 		log.Printf("[check] slot #%d (%s): dead (%s)", s.Index, detail.MaskedKey, msg)
+	case resp.StatusCode == http.StatusBadRequest:
+		msg := fmt.Sprintf("HTTP %d: %s", resp.StatusCode, bodySnippet)
+		if isCheckerInvalidKeyBody(body) {
+			p.MarkDead(s, msg)
+			detail.Result = "dead"
+			detail.Message = msg
+			log.Printf("[check] slot #%d (%s): dead (%s)", s.Index, detail.MaskedKey, msg)
+		} else {
+			detail.Result = "error"
+			detail.Message = msg
+			log.Printf("[check] slot #%d (%s): non-key 400 (%s)", s.Index, detail.MaskedKey, msg)
+		}
+	case resp.StatusCode == http.StatusServiceUnavailable || resp.StatusCode == http.StatusLocked:
+		msg := fmt.Sprintf("HTTP %d: %s", resp.StatusCode, bodySnippet)
+		p.MarkShortCooldown(s, resp.StatusCode, bodySnippet)
+		detail.Result = "error"
+		detail.Message = msg
+		log.Printf("[check] slot #%d (%s): transient %s", s.Index, detail.MaskedKey, msg)
 	default:
 		msg := fmt.Sprintf("HTTP %d: %s", resp.StatusCode, bodySnippet)
 		detail.Result = "error"
@@ -167,4 +187,11 @@ func (p *Pool) checkSingleSlot(parentCtx context.Context, s *Slot) SlotCheckDeta
 	}
 
 	return detail
+}
+
+func isCheckerInvalidKeyBody(body []byte) bool {
+	s := string(body)
+	return strings.Contains(s, "API_KEY_INVALID") ||
+		strings.Contains(s, "API key not valid") ||
+		strings.Contains(s, "API key expired")
 }

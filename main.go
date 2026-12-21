@@ -152,6 +152,42 @@ func main() {
 		writeAPIJSON(w, http.StatusOK, summary)
 	})
 
+	mux.HandleFunc("/api/reset-bans", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			writeAPIError(w, http.StatusMethodNotAllowed, "method not allowed")
+			return
+		}
+		cleared := p.ResetBans()
+		writeAPIJSON(w, http.StatusOK, map[string]any{
+			"ok":      true,
+			"cleared": cleared,
+			"reset":   cleared,
+			"stats":   p.Stats(),
+		})
+	})
+
+	mux.HandleFunc("/api/routing", func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method {
+		case http.MethodGet:
+			writeAPIJSON(w, http.StatusOK, proxyHandler.GetRoutingConfig())
+		case http.MethodPost:
+			var req struct {
+				DefaultModel    string `json:"default_model"`
+				ReasoningEffort string `json:"reasoning_effort"`
+			}
+			if r.Body != nil {
+				if err := json.NewDecoder(r.Body).Decode(&req); err != nil && !errors.Is(err, io.EOF) {
+					writeAPIError(w, http.StatusBadRequest, "invalid JSON: "+err.Error())
+					return
+				}
+			}
+			cfg := proxyHandler.SetRoutingConfig(req.DefaultModel, req.ReasoningEffort)
+			writeAPIJSON(w, http.StatusOK, cfg)
+		default:
+			writeAPIError(w, http.StatusMethodNotAllowed, "method not allowed")
+		}
+	})
+
 	mux.HandleFunc("/api/zed", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
 			writeAPIError(w, http.StatusMethodNotAllowed, "method not allowed")
@@ -185,6 +221,7 @@ func main() {
 	srv := &http.Server{
 		Handler:           apiSecurityMiddleware(mux, port),
 		ReadHeaderTimeout: 15 * time.Second,
+		IdleTimeout:       120 * time.Second,
 		WriteTimeout:      0, // Disabled: infinite wait allowed for long retries/streams
 	}
 

@@ -689,3 +689,29 @@ func TestHTTPMaxBytesAndRetryDecodeError(t *testing.T) {
 		t.Errorf("expected 404 for empty retry body on missing run, got %d", resp.StatusCode)
 	}
 }
+
+func TestOrchestratorSkipsThoughtPartsAndCanonicalizesHydrogen(t *testing.T) {
+	var seenPath string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seenPath = r.URL.Path
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"internal reasoning\",\"thought\":true},{\"text\":\"final answer\"}]}}]}\n\n")
+	}))
+	defer srv.Close()
+
+	_, mgr := newTestPoolAndManager(t, []string{"AIzaSyThoughtKey0000001"}, srv)
+	snap, err := mgr.CreateRun(context.Background(), CreateRunRequest{
+		Wait:   true,
+		Model:  "gemini-hydrogen",
+		Prompt: "solve",
+	})
+	if err != nil {
+		t.Fatalf("CreateRun: %v", err)
+	}
+	if !strings.Contains(seenPath, "/models/gemini-4-hydrogen:") {
+		t.Fatalf("expected gemini-hydrogen to canonicalize to gemini-4-hydrogen, got path %q", seenPath)
+	}
+	if got := snap.Agents[0].Output; got != "final answer" {
+		t.Fatalf("expected thought parts to be excluded from output, got %q", got)
+	}
+}

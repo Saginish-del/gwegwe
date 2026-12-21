@@ -331,6 +331,14 @@ func (m *Manager) CreateRun(ctx context.Context, req CreateRunRequest) (RunSnaps
 	return m.GetRun(run.id)
 }
 
+func canonicalizeOrchModel(raw string) string {
+	s := strings.TrimPrefix(strings.TrimSpace(raw), "models/")
+	if strings.EqualFold(s, "gemini-hydrogen") {
+		return "gemini-4-hydrogen"
+	}
+	return s
+}
+
 func expandAgentSpecs(req CreateRunRequest) ([]AgentSpec, error) {
 	if len(req.Agents) > 0 {
 		out := make([]AgentSpec, 0, len(req.Agents))
@@ -353,9 +361,9 @@ func expandAgentSpecs(req CreateRunRequest) ([]AgentSpec, error) {
 			if role == "" {
 				role = id
 			}
-			model := strings.TrimPrefix(strings.TrimSpace(a.Model), "models/")
+			model := canonicalizeOrchModel(a.Model)
 			if model == "" {
-				model = strings.TrimPrefix(strings.TrimSpace(req.Model), "models/")
+				model = canonicalizeOrchModel(req.Model)
 			}
 			if model == "" {
 				model = defaultModel
@@ -421,9 +429,9 @@ func expandAgentSpecs(req CreateRunRequest) ([]AgentSpec, error) {
 			return nil, fmt.Errorf("%w: prompt is required for agent %d", ErrInvalidInput, i+1)
 		}
 
-		model := strings.TrimPrefix(strings.TrimSpace(req.Model), "models/")
+		model := canonicalizeOrchModel(req.Model)
 		if len(req.Models) > 0 {
-			m := strings.TrimPrefix(strings.TrimSpace(req.Models[i%len(req.Models)]), "models/")
+			m := canonicalizeOrchModel(req.Models[i%len(req.Models)])
 			if m != "" {
 				model = m
 			}
@@ -610,7 +618,7 @@ func (m *Manager) RetryAgent(ctx context.Context, runID, agentID string, req Ret
 		r.ctx, r.cancel = context.WithCancel(context.Background())
 	}
 
-	if newModel := strings.TrimPrefix(strings.TrimSpace(req.Model), "models/"); newModel != "" {
+	if newModel := canonicalizeOrchModel(req.Model); newModel != "" {
 		if !validModelRe.MatchString(newModel) {
 			m.mu.Unlock()
 			return AgentSnapshot{}, fmt.Errorf("%w: invalid model name %q", ErrInvalidInput, newModel)
@@ -742,8 +750,11 @@ func (m *Manager) runAgent(r *runState, ag *agentState, preferredSlot int) {
 		default:
 			close(doneCh)
 		}
-		m.maybeFinishRunLocked(r)
+		finishEv := m.maybeFinishRunLocked(r)
 		m.mu.Unlock()
+		if finishEv != nil {
+			m.publish(*finishEv)
+		}
 	}()
 
 	tried := make(map[int]bool)
@@ -765,6 +776,11 @@ func (m *Manager) runAgent(r *runState, ag *agentState, preferredSlot int) {
 		if slot == nil {
 			var err error
 			slot, err = m.pool.ReserveFreeSlot(agCtx, agentLabel, tried)
+			if err != nil && errors.Is(err, pool.ErrAllKeysExhausted) && !errors.Is(err, pool.ErrPermanentPoolExhausted) && len(tried) > 0 {
+				// All live keys were already tried in this agent's cycle; clear tried and wait for short cooldowns.
+				tried = make(map[int]bool)
+				slot, err = m.pool.ReserveFreeSlot(agCtx, agentLabel, tried)
+			}
 			if err != nil {
 				if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 					m.setAgentTerminal(r, ag, AgentCanceled, "canceled")
@@ -895,8 +911,25 @@ func (m *Manager) executeTurn(ctx context.Context, runID string, ag *agentState,
 	status := resp.StatusCode
 	if status == http.StatusTooManyRequests {
 		errBody, _ := io.ReadAll(io.LimitReader(resp.Body, 64*1024))
-		m.pool.Handle429(slot, errBody)
-		return "", true, 0, "HTTP 429 rate limited"
+		respHeader := resp.Header.Clone()
+		retryAfter := strings.TrimSpace(respHeader.Get("Retry-After"))
+		cdInfo := m.pool.Handle429Ex(slot, respHeader, errBody)
+		snippet := strings.Join(strings.Fields(string(errBody)), " ")
+		if len(snippet) > 200 {
+			snippet = snippet[:200] + "..."
+		}
+		pauseKind := "rpm_cooldown"
+		if cdInfo.Daily {
+			pauseKind = "daily_quota_ban"
+		}
+		pauseUntil := cdInfo.Until.UTC().Format(time.RFC3339)
+		pauseDur := time.Until(cdInfo.Until).Round(time.Second)
+		if pauseDur < 0 {
+			pauseDur = 0
+		}
+		log.Printf("[ORCH RETRY] Key #%d (%s) HTTP %d | Retry-After: %q | Pause: %s (%s, until %s) | Body: %s | switching to next key...",
+			slot.Index, pool.MaskKey(slot.Key), status, retryAfter, pauseKind, pauseDur, pauseUntil, snippet)
+		return "", true, 0, fmt.Sprintf("HTTP %d %s (%s, until %s): %s", status, pauseKind, pauseDur, pauseUntil, snippet)
 	}
 
 	if status == http.StatusServiceUnavailable || status == http.StatusLocked {
@@ -1081,16 +1114,16 @@ func (m *Manager) setAgentTerminal(r *runState, ag *agentState, status AgentStat
 	})
 }
 
-func (m *Manager) maybeFinishRunLocked(r *runState) {
+func (m *Manager) maybeFinishRunLocked(r *runState) *Event {
 	if r.status != RunRunning {
-		return
+		return nil
 	}
 	doneCount := 0
 	failCount := 0
 	cancelCount := 0
 	for _, ag := range r.agents {
 		if isAgentActive(ag.status) {
-			return
+			return nil
 		}
 		switch ag.status {
 		case AgentDone:
@@ -1120,12 +1153,12 @@ func (m *Manager) maybeFinishRunLocked(r *runState) {
 	}
 
 	summary := m.buildRunSummaryLocked(r)
-	go m.publish(Event{
+	return &Event{
 		Type:   "run_finished",
 		RunID:  r.id,
 		Status: string(r.status),
 		Run:    &summary,
-	})
+	}
 }
 
 func (m *Manager) buildRunSummaryLocked(r *runState) RunSummary {
@@ -1245,7 +1278,8 @@ func extractTextFromGeminiJSON(raw []byte) string {
 		Candidates []struct {
 			Content struct {
 				Parts []struct {
-					Text string `json:"text"`
+					Text    string `json:"text"`
+					Thought bool   `json:"thought,omitempty"`
 				} `json:"parts"`
 			} `json:"content"`
 		} `json:"candidates"`
@@ -1258,6 +1292,9 @@ func extractTextFromGeminiJSON(raw []byte) string {
 	}
 	var sb strings.Builder
 	for _, p := range parsed.Candidates[0].Content.Parts {
+		if p.Thought {
+			continue
+		}
 		sb.WriteString(p.Text)
 	}
 	return sb.String()

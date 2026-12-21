@@ -108,9 +108,14 @@ func TestNoKeysAvailableReturnsImmediately(t *testing.T) {
 }
 
 func TestReplaceModelInPathDoesNotTouchQuery(t *testing.T) {
-	got := replaceModelInPath("/v1beta/models/gemini-3.6-flash:generateContent", 1)
-	if got != "/v1beta/models/gemini-3.5-flash-lite:generateContent" {
+	got := replaceModelInPath("/v1beta/models/gemini-3.8-flash:generateContent", 1)
+	if got != "/v1beta/models/gemini-3.6-flash:generateContent" {
 		t.Errorf("unexpected path: %s", got)
+	}
+	// gemini-3.6-flash stays on gemini-3.6-flash (no cycle / upward jump)
+	stay := replaceModelInPath("/v1beta/models/gemini-3.6-flash:generateContent", 1)
+	if stay != "/v1beta/models/gemini-3.6-flash:generateContent" {
+		t.Errorf("expected gemini-3.6-flash to stay at itself, got %s", stay)
 	}
 	// Model name outside /models/ should remain untouched
 	unchanged := replaceModelInPath("/v1beta/other/gemini-3.6-flash", 1)

@@ -91,6 +91,78 @@
     .card-value.red { color: var(--red); }
     .card-value.cyan { color: #39c5cf; }
 
+    .routing-panel {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 10px 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+
+    .routing-controls {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      align-items: center;
+    }
+
+    .routing-controls select {
+      background: var(--btn-bg);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 5px 8px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 12px;
+      outline: none;
+    }
+
+    .effort-group {
+      display: inline-flex;
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      overflow: hidden;
+    }
+
+    .effort-btn {
+      border: none;
+      border-radius: 0;
+      padding: 5px 10px;
+      font-size: 11px;
+      background: var(--btn-bg);
+      color: var(--muted);
+    }
+
+    .effort-btn.active {
+      background: #1f6feb;
+      color: #ffffff;
+    }
+
+    .chain-view {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 6px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 11px;
+    }
+
+    .chain-step {
+      padding: 2px 7px;
+      border-radius: 999px;
+      border: 1px solid var(--border);
+      background: rgba(88, 166, 255, 0.08);
+      color: var(--text);
+    }
+
+    .chain-step.primary {
+      border-color: rgba(63, 185, 80, 0.5);
+      background: rgba(63, 185, 80, 0.12);
+      color: var(--green);
+    }
+
     .slots-panel {
       background: var(--panel);
       border: 1px solid var(--border);
@@ -151,8 +223,16 @@
     .status-pill.leased { color: #39c5cf; border-color: rgba(57,197,207,0.5); background: rgba(57,197,207,0.1); }
     .status-pill.in_use { color: var(--accent); border-color: rgba(88,166,255,0.5); background: rgba(88,166,255,0.12); }
     .status-pill.reserved { color: #bc8cff; border-color: rgba(188,140,255,0.5); background: rgba(188,140,255,0.1); }
-    .status-pill.cooldown, .status-pill.daily_blocked { color: var(--yellow); border-color: rgba(210,153,34,0.5); background: rgba(210,153,34,0.1); }
+    .status-pill.cooldown { color: #f0883e; border-color: rgba(240,136,62,0.55); background: rgba(240,136,62,0.12); }
+    .status-pill.daily_blocked { color: var(--yellow); border-color: rgba(210,153,34,0.5); background: rgba(210,153,34,0.1); }
     .status-pill.dead { color: var(--red); border-color: rgba(248,81,73,0.5); background: rgba(248,81,73,0.1); }
+
+    .slots-actions {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-wrap: wrap;
+    }
 
     .btn-sm {
       padding: 3px 8px;
@@ -312,13 +392,37 @@
       </div>
     </div>
 
+    <div class="routing-panel">
+      <div class="slots-header">
+        <strong>Стартовая модель и reasoning</strong>
+        <span class="hint" id="routing-effort-hint">effort: medium</span>
+      </div>
+      <div class="routing-controls">
+        <select id="routing-model">
+          <option value="gemini-helium">gemini-helium</option>
+          <option value="gemini-4-hydrogen">gemini-4-hydrogen</option>
+          <option value="gemini-3.8-flash">gemini-3.8-flash</option>
+          <option value="gemini-3.6-flash">gemini-3.6-flash</option>
+        </select>
+        <div class="effort-group" id="effort-group">
+          <button type="button" class="effort-btn" data-effort="low">low</button>
+          <button type="button" class="effort-btn active" data-effort="medium">medium</button>
+          <button type="button" class="effort-btn" data-effort="high">high</button>
+        </div>
+      </div>
+      <div class="chain-view" id="fallback-chain-view"></div>
+    </div>
+
     <div class="slots-panel">
       <div class="slots-header">
         <div>
           <strong>Слоты и брони сессий</strong>
           <span class="hint" id="lease-ttl-hint" style="margin-left:6px;">TTL: 10m</span>
         </div>
-        <button class="btn-sm" id="btn-release-all">Сбросить брони</button>
+        <div class="slots-actions">
+          <button class="btn-sm" id="btn-release-all">Сбросить брони</button>
+          <button class="btn-sm" id="btn-reset-bans">Сбросить баны</button>
+        </div>
       </div>
       <div class="slots-table-wrap">
         <table class="slots-table">
@@ -377,7 +481,12 @@
     const elDaily = document.getElementById('stat-daily');
     const elLeaseTTL = document.getElementById('lease-ttl-hint');
     const elSlotsTbody = document.getElementById('slots-tbody');
+    const elRoutingModel = document.getElementById('routing-model');
+    const elRoutingEffortHint = document.getElementById('routing-effort-hint');
+    const elFallbackChainView = document.getElementById('fallback-chain-view');
+    const elEffortButtons = Array.from(document.querySelectorAll('#effort-group .effort-btn'));
     const btnReleaseAll = document.getElementById('btn-release-all');
+    const btnResetBans = document.getElementById('btn-reset-bans');
     const elKeys = document.getElementById('keys-input');
     const elProxiesInput = document.getElementById('proxies-input');
     const elToast = document.getElementById('toast');
@@ -402,6 +511,38 @@
       const m = Math.floor(sec / 60);
       const s = sec % 60;
       return `${m}:${String(s).padStart(2, '0')}`;
+    }
+
+    function getCooldownDeadlineMs(slot) {
+      if (!slot || typeof slot !== 'object') return null;
+      const rem = Number(slot.cooldown_remaining_sec);
+      if (Number.isFinite(rem) && rem > 0) {
+        return Date.now() + rem * 1000;
+      }
+      if (typeof slot.cooldown_until === 'string' && slot.cooldown_until.trim() !== '') {
+        const parsed = Date.parse(slot.cooldown_until);
+        if (Number.isFinite(parsed)) {
+          return parsed;
+        }
+      }
+      return null;
+    }
+
+    function formatCooldownLabel(untilMs, nowMs = Date.now()) {
+      if (!Number.isFinite(untilMs)) return 'ПАУЗА';
+      const remSec = Math.max(0, Math.ceil((untilMs - nowMs) / 1000));
+      return `ПАУЗА ${remSec}с`;
+    }
+
+    function tickCooldowns() {
+      const nowMs = Date.now();
+      const pills = elSlotsTbody.querySelectorAll('.status-pill.cooldown[data-cooldown-until]');
+      for (const pill of pills) {
+        const untilMs = Number(pill.dataset.cooldownUntil);
+        if (Number.isFinite(untilMs)) {
+          pill.textContent = formatCooldownLabel(untilMs, nowMs);
+        }
+      }
     }
 
     function renderSlots(slots) {
@@ -442,7 +583,13 @@
         } else if (s.status === 'daily_blocked') {
           pill.textContent = 'БАН 24ч';
         } else if (s.status === 'cooldown') {
-          pill.textContent = 'КУЛДАУН';
+          const untilMs = getCooldownDeadlineMs(s);
+          if (untilMs !== null) {
+            pill.dataset.cooldownUntil = String(untilMs);
+            pill.textContent = formatCooldownLabel(untilMs);
+          } else {
+            pill.textContent = 'ПАУЗА';
+          }
         } else if (s.status === 'dead') {
           pill.textContent = 'МЁРТВ';
         } else if (s.status === 'in_use') {
@@ -532,6 +679,30 @@
     }
 
     btnReleaseAll.addEventListener('click', () => releaseLease({}));
+
+    btnResetBans.addEventListener('click', async () => {
+      btnResetBans.disabled = true;
+      try {
+        const res = await fetch('/api/reset-bans', { method: 'POST' });
+        const data = await parseJSONSafe(res);
+        if (!res.ok) {
+          showToast(data.error || `Не удалось сбросить баны (${res.status})`, 'err');
+          return;
+        }
+        const resetCount = Number(data.reset);
+        if (data.reset !== undefined && Number.isFinite(resetCount)) {
+          showToast(`Баны сброшены: ${resetCount}`, 'ok');
+        } else {
+          showToast('Баны сброшены', 'ok');
+        }
+        if (data.stats) applyStats(data.stats);
+        await loadStats();
+      } catch (e) {
+        showToast('Ошибка сети: ' + e.message, 'err');
+      } finally {
+        btnResetBans.disabled = false;
+      }
+    });
 
     async function loadPoolFiles() {
       try {
@@ -638,9 +809,72 @@
       }
     });
 
+    function applyRouting(cfg) {
+      if (!cfg || typeof cfg !== 'object') return;
+      if (cfg.default_model) elRoutingModel.value = cfg.default_model;
+      const effort = cfg.reasoning_effort || 'medium';
+      elRoutingEffortHint.textContent = `effort: ${effort}`;
+      for (const btn of elEffortButtons) {
+        btn.classList.toggle('active', btn.dataset.effort === effort);
+      }
+      elFallbackChainView.replaceChildren();
+      const chain = Array.isArray(cfg.fallback_chain) ? cfg.fallback_chain : [];
+      chain.forEach((m, idx) => {
+        if (idx > 0) {
+          const arrow = document.createElement('span');
+          arrow.className = 'hint';
+          arrow.textContent = '→';
+          elFallbackChainView.appendChild(arrow);
+        }
+        const badge = document.createElement('span');
+        badge.className = idx === 0 ? 'chain-step primary' : 'chain-step';
+        badge.textContent = m;
+        elFallbackChainView.appendChild(badge);
+      });
+    }
+
+    async function loadRouting() {
+      try {
+        const res = await fetch('/api/routing');
+        const data = await parseJSONSafe(res);
+        if (res.ok) applyRouting(data);
+      } catch (_) {}
+    }
+
+    async function saveRouting(payload) {
+      try {
+        const res = await fetch('/api/routing', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload)
+        });
+        const data = await parseJSONSafe(res);
+        if (!res.ok) {
+          showToast(data.error || `Ошибка сохранения маршрутизации (${res.status})`, 'err');
+          return;
+        }
+        applyRouting(data);
+        showToast(`Маршрутизация: ${data.default_model} (${data.reasoning_effort})`, 'ok');
+      } catch (e) {
+        showToast('Ошибка сети: ' + e.message, 'err');
+      }
+    }
+
+    elRoutingModel.addEventListener('change', () => {
+      saveRouting({ default_model: elRoutingModel.value });
+    });
+
+    for (const btn of elEffortButtons) {
+      btn.addEventListener('click', () => {
+        saveRouting({ default_model: elRoutingModel.value, reasoning_effort: btn.dataset.effort });
+      });
+    }
+
+    loadRouting();
     loadPoolFiles();
     loadStats();
     setInterval(loadStats, 3000);
+    setInterval(tickCooldowns, 1000);
   </script>
 </body>
 </html>

@@ -15,17 +15,18 @@ import (
 )
 
 type openAIChatRequest struct {
-	Model          string                `json:"model"`
-	Messages       []openAIMessage       `json:"messages"`
-	Stream         bool                  `json:"stream"`
-	StreamOptions  *openAIStreamOptions  `json:"stream_options,omitempty"`
-	Temperature    *float64              `json:"temperature,omitempty"`
-	TopP           *float64              `json:"top_p,omitempty"`
-	MaxTokens      *int                  `json:"max_tokens,omitempty"`
-	Stop           json.RawMessage       `json:"stop,omitempty"`
-	Tools          []openAITool          `json:"tools,omitempty"`
-	ToolChoice     json.RawMessage       `json:"tool_choice,omitempty"`
-	ResponseFormat *openAIResponseFormat `json:"response_format,omitempty"`
+	Model           string                `json:"model"`
+	Messages        []openAIMessage       `json:"messages"`
+	Stream          bool                  `json:"stream"`
+	StreamOptions   *openAIStreamOptions  `json:"stream_options,omitempty"`
+	Temperature     *float64              `json:"temperature,omitempty"`
+	TopP            *float64              `json:"top_p,omitempty"`
+	MaxTokens       *int                  `json:"max_tokens,omitempty"`
+	Stop            json.RawMessage       `json:"stop,omitempty"`
+	Tools           []openAITool          `json:"tools,omitempty"`
+	ToolChoice      json.RawMessage       `json:"tool_choice,omitempty"`
+	ResponseFormat  *openAIResponseFormat `json:"response_format,omitempty"`
+	ReasoningEffort string                `json:"reasoning_effort,omitempty"`
 }
 
 type openAIStreamOptions struct {
@@ -130,11 +131,12 @@ type geminiInlineData struct {
 }
 
 type geminiGenConfig struct {
-	Temperature      *float64 `json:"temperature,omitempty"`
-	TopP             *float64 `json:"topP,omitempty"`
-	MaxOutputTokens  *int     `json:"maxOutputTokens,omitempty"`
-	StopSequences    []string `json:"stopSequences,omitempty"`
-	ResponseMimeType string   `json:"responseMimeType,omitempty"`
+	Temperature      *float64       `json:"temperature,omitempty"`
+	TopP             *float64       `json:"topP,omitempty"`
+	MaxOutputTokens  *int           `json:"maxOutputTokens,omitempty"`
+	StopSequences    []string       `json:"stopSequences,omitempty"`
+	ResponseMimeType string         `json:"responseMimeType,omitempty"`
+	ThinkingConfig   map[string]any `json:"thinkingConfig,omitempty"`
 }
 
 type geminiUsageMetadata struct {
@@ -281,14 +283,35 @@ func (h *Handler) ServeChatCompletions(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	model := strings.TrimPrefix(strings.TrimSpace(reqBody.Model), "models/")
+	cfg := h.GetRoutingConfig()
+	rawModel := strings.TrimPrefix(strings.TrimSpace(reqBody.Model), "models/")
+	model, modelEffort := ParseModelAndEffort(rawModel)
 	if model == "" {
-		model = "gemini-3.6-flash"
+		model = cfg.DefaultModel
 	} else if model == "router-auto" {
 		model = resolveAutoModel(reqBody)
 	}
 
+	effort := ""
+	if norm, ok := NormalizeReasoningEffort(reqBody.ReasoningEffort); ok {
+		effort = norm
+	} else if hdrEff := ResolveEffortFromHeader(r.Header); hdrEff != "" {
+		effort = hdrEff
+	} else if modelEffort != "" {
+		effort = modelEffort
+	} else {
+		effort = cfg.ReasoningEffort
+	}
+
 	gemReq := convertOpenAIToGemini(reqBody)
+	if effort != "" {
+		if _, thinkingCfg := MapReasoningForModel(model, effort); thinkingCfg != nil {
+			if gemReq.GenerationConfig == nil {
+				gemReq.GenerationConfig = &geminiGenConfig{}
+			}
+			gemReq.GenerationConfig.ThinkingConfig = thinkingCfg
+		}
+	}
 	gemBytes, err := json.Marshal(gemReq)
 	if err != nil {
 		writeJSONError(w, http.StatusInternalServerError, "failed to marshal Gemini payload: "+err.Error())
@@ -309,6 +332,9 @@ func (h *Handler) ServeChatCompletions(w http.ResponseWriter, r *http.Request) {
 			return nil, err
 		}
 		req.Header.Set("Content-Type", "application/json")
+		if effort != "" {
+			req.Header.Set("X-Reasoning-Effort", effort)
+		}
 		req.Header.Set("x-goog-api-key", slot.Key)
 		return req, nil
 	})

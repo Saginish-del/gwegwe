@@ -4,11 +4,19 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
+	"fmt"
 	"log"
 	"os"
 	"strings"
 	"time"
 	"unicode"
+)
+
+var (
+	// ErrPermanentPoolExhausted indicates all configured keys are dead or frozen in daily quota ban,
+	// so callers should fail fast with HTTP 429 instead of looping indefinitely.
+	ErrPermanentPoolExhausted = errors.New("all configured keys are dead or have exhausted daily quota")
 )
 
 const (
@@ -97,10 +105,7 @@ func (p *Pool) AcquireSlotForSession(ctx context.Context, hint SessionHint, excl
 
 		slot, _, acquireErr := p.tryAcquireForSession(hint, excluded)
 		if slot != nil {
-			release := func() {
-				p.ReleaseSlot(slot, MicroCooldownDuration)
-			}
-			return slot, release, nil
+			return slot, p.releaseOnce(slot), nil
 		}
 
 		if acquireErr != nil {
@@ -142,9 +147,30 @@ func (p *Pool) tryAcquireForSession(hint SessionHint, excluded map[int]bool) (*S
 		errCooling := now.Before(slot.ErrorCooldownUntil)
 
 		if !slot.Dead && slot.ReservedBy == "" && !isExcluded && !errCooling {
-			// If our own slot is busy or still in micro-cooldown, WAIT on it
-			// rather than jumping to another key.
-			if slot.InUse || now.Before(slot.MicroCooldownUntil) {
+			if slot.InUse {
+				// Our key already serves another in-flight request of the SAME session (parallel
+				// salvo with an identical conversation prefix, or parallel calls of one agent).
+				// Waiting here serialized the whole salvo on one key (request N waited for N-1
+				// plus a micro-cooldown each). Borrow another key for this call instead; the
+				// lease itself stays pinned to its slot.
+				skip := make(map[int]bool, len(excluded)+1)
+				for k, v := range excluded {
+					skip[k] = v
+				}
+				skip[slot.Index] = true
+				if other, _ := p.pickSlotForAcquireLocked(now, skip, true); other != nil {
+					other.InUse = true
+					lease.LastUsed = now
+					lease.ExpiresAt = now.Add(ttl)
+					p.totalRequests.Add(1)
+					log.Printf("[LEASE] session=%s slot #%d busy, parallel request -> slot #%d (overflow)", lease.SessionID, slot.Index, other.Index)
+					return other, lease.SessionID, nil
+				}
+				// No other key free right now: wait for any key (including ours) to free up.
+				return nil, lease.SessionID, nil
+			}
+			// Our own key just finished (micro-cooldown is ~1s): wait for it to keep stickiness.
+			if now.Before(slot.MicroCooldownUntil) {
 				return nil, lease.SessionID, nil
 			}
 			if slot.DailyBlocked {
@@ -233,6 +259,7 @@ func (p *Pool) pickSlotForAcquireLocked(now time.Time, excluded map[int]bool, al
 	}
 
 	liveCount := 0
+	dailyBlockedCount := 0
 	eligibleCount := 0
 
 	// Pass 1: prefer slots without any active session lease.
@@ -240,10 +267,16 @@ func (p *Pool) pickSlotForAcquireLocked(now time.Time, excluded map[int]bool, al
 		idx := (p.nextIdx + i) % n
 		slot := p.slots[idx]
 
-		if slot.Dead || slot.ReservedBy != "" {
+		if slot.Dead {
 			continue
 		}
+		// Reserved (orchestrator) slots are live keys that will come back: counting them as
+		// "not live" made regular requests fail instantly with ErrNoKeysAvailable ("no keys
+		// configured") whenever the orchestrator held every key.
 		liveCount++
+		if slot.DailyBlocked && now.Before(slot.ErrorCooldownUntil) {
+			dailyBlockedCount++
+		}
 
 		if excluded != nil && excluded[slot.Index] {
 			continue
@@ -267,8 +300,8 @@ func (p *Pool) pickSlotForAcquireLocked(now time.Time, excluded map[int]bool, al
 		return slot, nil
 	}
 
-	if liveCount == 0 {
-		return nil, ErrNoKeysAvailable
+	if liveCount == 0 || dailyBlockedCount == liveCount {
+		return nil, fmt.Errorf("%w: %w", ErrAllKeysExhausted, ErrPermanentPoolExhausted)
 	}
 	if eligibleCount == 0 {
 		return nil, ErrAllKeysExhausted
@@ -365,7 +398,18 @@ func (p *Pool) findMatchingSessionLocked(hint SessionHint, now time.Time) *Sessi
 			continue
 		}
 		if hint.MsgCount <= 1 {
-			if l.LastMsgCount > 1 || now.Sub(l.LastUsed) >= sameTurnRetryWindow {
+			retryWin := sameTurnRetryWindow
+			if l.SlotIndex < 0 {
+				retryWin = 4 * time.Minute
+			}
+			if l.LastMsgCount > 1 || now.Sub(l.LastUsed) >= retryWin {
+				continue
+			}
+			// If l's bound slot is actively serving an in-flight request right now,
+			// an incoming Turn-1 request without ExplicitID is a parallel conversation
+			// starting with the same prompt (not a post-error retry of l). Let it take
+			// its own independent slot and lease instead of colliding on l.
+			if l.SlotIndex >= 0 && l.SlotIndex < len(p.slots) && p.slots[l.SlotIndex].InUse {
 				continue
 			}
 		} else {

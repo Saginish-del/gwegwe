@@ -2,6 +2,7 @@ package pool
 
 import (
 	"context"
+	"net/http"
 	"strings"
 	"testing"
 	"time"
@@ -135,13 +136,91 @@ func TestHandle429RetryDelay(t *testing.T) {
 		t.Fatalf("expected clamped ~5m cooldown, got %v", gotDur)
 	}
 
-	// 4. Without retryDelay falls back to RPMCooldownDuration (50s).
+	// 4. Without retryDelay falls back to exponential backoff starting at 15s.
 	bodyNoDelay := []byte(`{"error":{"code":429,"message":"Rate limit exceeded"}}`)
 	before = time.Now()
 	p.Handle429(p.slots[3], bodyNoDelay)
 	gotDur = p.slots[3].ErrorCooldownUntil.Sub(before)
-	if gotDur < RPMCooldownDuration-2*time.Second || gotDur > RPMCooldownDuration+2*time.Second {
-		t.Fatalf("expected fallback ~%s cooldown, got %v", RPMCooldownDuration, gotDur)
+	if gotDur < 13*time.Second || gotDur > 17*time.Second {
+		t.Fatalf("expected fallback ~15s backoff cooldown, got %v", gotDur)
+	}
+	if p.slots[3].DailyBlocked {
+		t.Fatalf("expected non-daily 429 not to set DailyBlocked")
+	}
+}
+
+func TestClassify429AndResetBans(t *testing.T) {
+	now := time.Date(2026, 12, 20, 10, 0, 0, 0, time.UTC)
+
+	// 1. Retry-After seconds header overrides daily keyword.
+	h := http.Header{}
+	h.Set("Retry-After", "22")
+	res := Classify429(h, []byte(`{"error":{"message":"Quota exceeded: GenerateRequestsPerDay"}}`), 0, now)
+	if res.Kind != RateLimitRPM {
+		t.Fatalf("expected short Retry-After to prevent daily ban, got %v", res.Kind)
+	}
+	if res.Cooldown != 22*time.Second {
+		t.Fatalf("expected 22s cooldown, got %v", res.Cooldown)
+	}
+
+	// 2. Retry-After HTTP-date header.
+	hDate := http.Header{}
+	hDate.Set("Retry-After", now.Add(45*time.Second).UTC().Format(http.TimeFormat))
+	resDate := Classify429(hDate, []byte(`{"error":{"message":"RESOURCE_EXHAUSTED"}}`), 0, now)
+	if resDate.Kind != RateLimitRPM || resDate.Cooldown != 45*time.Second {
+		t.Fatalf("expected HTTP-date 45s cooldown, got kind=%v dur=%v", resDate.Kind, resDate.Cooldown)
+	}
+
+	// 3. Explicit daily quota without short Retry-After triggers daily ban until 08:05 UTC.
+	for _, body := range []string{
+		`GenerateRequestsPerDay`,
+		`quota metric PerDay exceeded`,
+		`daily request limit reached`,
+		`limit per day exceeded`,
+		`FREE_TIER_REQUESTS_PER_DAY`,
+	} {
+		r := Classify429(nil, []byte(body), 0, now)
+		if r.Kind != RateLimitDaily {
+			t.Fatalf("expected daily ban for %q, got %v", body, r.Kind)
+		}
+		if r.DailyResetAt.Hour() != 8 || r.DailyResetAt.Minute() != 5 {
+			t.Fatalf("expected 08:05 UTC reset, got %v", r.DailyResetAt)
+		}
+	}
+
+	// 4. Plain RESOURCE_EXHAUSTED / RPM / TPM does NOT trigger daily ban; backoff steps 15s->30s->60s->120s->5m.
+	want := []time.Duration{15 * time.Second, 30 * time.Second, 60 * time.Second, 120 * time.Second, 5 * time.Minute, 5 * time.Minute}
+	for i, w := range want {
+		r := Classify429(nil, []byte(`{"error":{"status":"RESOURCE_EXHAUSTED"}}`), i, now)
+		if r.Kind != RateLimitRPM || r.Cooldown != w {
+			t.Fatalf("step %d: got kind=%v dur=%v, want rpm/%v", i, r.Kind, r.Cooldown, w)
+		}
+	}
+
+	// 5. Stats exposes ban_kind/ban_until/ban_reason and ResetBans clears everything.
+	p := newSessionTestPool(t, []string{"key-0-000000001", "key-1-000000002", "key-2-000000003"})
+	p.Handle429Ex(p.slots[0], nil, []byte(`{"error":{"status":"RESOURCE_EXHAUSTED"}}`))
+	p.Handle429Ex(p.slots[1], nil, []byte(`{"error":{"message":"GenerateRequestsPerDay"}}`))
+	p.MarkDead(p.slots[2], "HTTP 403: invalid key")
+
+	st := p.Stats()
+	if st.Slots[0].BanKind != "cooldown" || st.Slots[0].BanUntil == "" || st.Slots[0].BanReason == "" {
+		t.Fatalf("expected cooldown ban fields on slot 0, got %+v", st.Slots[0])
+	}
+	if st.Slots[1].BanKind != "daily" || st.Slots[1].BanUntil == "" || st.Slots[1].BanReason == "" {
+		t.Fatalf("expected daily ban fields on slot 1, got %+v", st.Slots[1])
+	}
+	if st.Slots[2].BanKind != "dead" || st.Slots[2].BanReason == "" {
+		t.Fatalf("expected dead ban fields on slot 2, got %+v", st.Slots[2])
+	}
+
+	reset := p.ResetBans()
+	if reset != 3 {
+		t.Fatalf("expected ResetBans to reset 3 slots, got %d", reset)
+	}
+	st = p.Stats()
+	if st.FreeKeys != 3 || st.CooldownKeys != 0 || st.DailyBlocked != 0 || st.DeadKeys != 0 {
+		t.Fatalf("expected all 3 slots free after ResetBans, got %+v", st)
 	}
 }
 

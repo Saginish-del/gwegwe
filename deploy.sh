@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 set -e
-cd "$(cd "$(dirname "$0")" && pwd)"
+cd ~/projects/router
 echo "1. Прогоняю тесты..."
 go test ./...
 echo "2. Собираю новый бинарник..."
