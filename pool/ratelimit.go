@@ -3,6 +3,7 @@ package pool
 import (
 	"encoding/json"
 	"fmt"
+	"math/rand/v2"
 	"net/http"
 	"strconv"
 	"strings"
@@ -110,6 +111,20 @@ func ParseRetryInfoDelay(body []byte) (time.Duration, bool) {
 	return 0, false
 }
 
+const cooldownJitterFraction = 0.15
+
+// ApplyCooldownJitter adds ±15% random jitter to a rate-limit cooldown duration
+// so concurrent slots that hit 429 at the same instant do not wake up simultaneously.
+// The result is clamped to [minRetryCooldown, maxRetryCooldown].
+func ApplyCooldownJitter(dur time.Duration) time.Duration {
+	if dur <= 0 {
+		return dur
+	}
+	factor := (1.0 - cooldownJitterFraction) + rand.Float64()*(2.0*cooldownJitterFraction)
+	jittered := time.Duration(float64(dur) * factor)
+	return clampCooldown(jittered)
+}
+
 func clampCooldown(dur time.Duration) time.Duration {
 	if dur < minRetryCooldown {
 		return minRetryCooldown
@@ -120,32 +135,75 @@ func clampCooldown(dur time.Duration) time.Duration {
 	return dur
 }
 
-// IsDailyQuotaBody inspects response body for daily quota indicators.
-// Explicit daily quota keywords in Google AI Studio / Gemini:
-// "GenerateRequestsPerDay", "PerDay", "daily", "per day", "FREE_TIER_REQUESTS_PER_DAY"
-func IsDailyQuotaBody(body []byte) (bool, string) {
-	lower := strings.ToLower(string(body))
-
+// isDailyQuotaPhrase checks an explicit message/metric string for daily quota indicators.
+// Deliberately avoids bare "daily" to prevent false-positive 24h bans on unrelated error prose.
+func isDailyQuotaPhrase(s string) (bool, string) {
+	lower := strings.ToLower(s)
 	keywords := []struct {
 		phrase string
 		label  string
 	}{
 		{"generaterequestsperday", "GenerateRequestsPerDay"},
 		{"free_tier_requests_per_day", "FREE_TIER_REQUESTS_PER_DAY"},
+		{"requests_per_day", "requests_per_day"},
+		{"requests per day", "requests per day"},
 		{"perday", "PerDay"},
 		{"per day", "per day"},
 		{"daily quota", "daily quota"},
 		{"daily request limit", "daily request limit"},
 		{"daily limit", "daily limit"},
-		{"daily", "daily"},
+		{"daily free tier", "daily free tier"},
 	}
-
 	for _, kw := range keywords {
-		if strings.Contains(lower, strings.ToLower(kw.phrase)) {
+		if strings.Contains(lower, kw.phrase) {
 			return true, kw.label
 		}
 	}
 	return false, ""
+}
+
+// IsDailyQuotaBody inspects response body for daily quota indicators.
+// It checks structured Gemini QuotaFailure violations first, then explicit daily quota phrases
+// in the error message (or raw body if non-JSON), avoiding bare "daily" false positives.
+func IsDailyQuotaBody(body []byte) (bool, string) {
+	trimmed := strings.TrimSpace(string(body))
+	if trimmed == "" {
+		return false, ""
+	}
+
+	if strings.HasPrefix(trimmed, "{") {
+		var env struct {
+			Error struct {
+				Message string `json:"message"`
+				Details []struct {
+					Type       string `json:"@type"`
+					Violations []struct {
+						QuotaMetric string `json:"quotaMetric"`
+						QuotaID     string `json:"quotaId"`
+						Description string `json:"description"`
+					} `json:"violations"`
+				} `json:"details"`
+			} `json:"error"`
+		}
+		if err := json.Unmarshal([]byte(trimmed), &env); err == nil {
+			for _, d := range env.Error.Details {
+				for _, v := range d.Violations {
+					for _, field := range []string{v.QuotaID, v.QuotaMetric, v.Description} {
+						if ok, label := isDailyQuotaPhrase(field); ok {
+							return true, label
+						}
+					}
+				}
+			}
+			if env.Error.Message != "" {
+				return isDailyQuotaPhrase(env.Error.Message)
+			}
+			// Structured JSON error with no message/violations: do not match arbitrary JSON keys.
+			return false, ""
+		}
+	}
+
+	return isDailyQuotaPhrase(trimmed)
 }
 
 // Classify429 analyzes the HTTP 429 response:

@@ -78,7 +78,7 @@ func (h *Handler) ServeNative(w http.ResponseWriter, r *http.Request) {
 
 	hint := extractSessionHintFromGemini(r.Method, r.URL.Path, r.Header, bodyBytes)
 
-	resp, _, release, err := h.doWithRetrySession(r.Context(), modelName, hint, func(slot *pool.Slot) (*http.Request, error) {
+	resp, slot, release, err := h.doWithRetrySession(r.Context(), modelName, hint, func(slot *pool.Slot) (*http.Request, error) {
 		var bodyReader io.Reader
 		if len(bodyBytes) > 0 {
 			bodyReader = bytes.NewReader(bodyBytes)
@@ -101,10 +101,19 @@ func (h *Handler) ServeNative(w http.ResponseWriter, r *http.Request) {
 	defer release()
 	defer resp.Body.Close()
 
+	activeModel := modelName
+	if resp.Request != nil && resp.Request.URL != nil {
+		if m := parseModelFromPath(resp.Request.URL.Path); m != "" {
+			activeModel = CanonicalizeModel(m)
+		}
+	}
+	isSSE := strings.Contains(strings.ToLower(resp.Header.Get("Content-Type")), "text/event-stream") ||
+		strings.Contains(r.URL.Path, ":streamGenerateContent")
+
 	copyResponseHeaders(w.Header(), resp.Header)
 	w.WriteHeader(resp.StatusCode)
 
-	streamBody(w, resp.Body)
+	h.streamNativeBody(w, resp.Body, slot, activeModel, isSSE)
 }
 
 func hasExplicitThinkingConfig(body []byte) bool {
@@ -121,24 +130,95 @@ func hasExplicitThinkingConfig(body []byte) bool {
 	return ok && len(bytes.TrimSpace(raw)) > 0 && string(bytes.TrimSpace(raw)) != "null"
 }
 
+const maxSSEInspectLineBytes = 4 << 20 // 4 MiB
+
 func streamBody(w http.ResponseWriter, src io.Reader) {
+	var h Handler
+	h.streamNativeBody(w, src, nil, "", false)
+}
+
+func (h *Handler) streamNativeBody(w http.ResponseWriter, src io.Reader, slot *pool.Slot, activeModel string, isSSE bool) {
 	flusher, canFlush := w.(http.Flusher)
 	if canFlush {
 		flusher.Flush()
+	}
+
+	idleTimeout := h.streamIdleTimeout()
+	timedOut := func() bool { return false }
+	touch := func() {}
+	if closer, ok := src.(io.Closer); ok {
+		var stop func()
+		touch, stop, timedOut = watchIdleStream(idleTimeout, closer)
+		defer stop()
+	}
+
+	var pendingLine []byte
+	checkSSELine := func(line []byte) bool {
+		trimmed := bytes.TrimSpace(line)
+		if !bytes.HasPrefix(trimmed, []byte("data:")) {
+			return false
+		}
+		payload := bytes.TrimSpace(trimmed[len("data:"):])
+		if len(payload) == 0 || bytes.Equal(payload, []byte("[DONE]")) {
+			return false
+		}
+		if ibErr, ok := DetectInBandSSEError(payload); ok {
+			h.applyInBandSSECooldown(slot, activeModel, ibErr)
+			return true
+		}
+		return false
 	}
 
 	buf := make([]byte, 32*1024)
 	for {
 		n, err := src.Read(buf)
 		if n > 0 {
-			if _, wErr := w.Write(buf[:n]); wErr != nil {
+			touch()
+			chunk := buf[:n]
+			if _, wErr := w.Write(chunk); wErr != nil {
 				return
 			}
 			if canFlush {
 				flusher.Flush()
 			}
+			if isSSE {
+				for len(chunk) > 0 {
+					nl := bytes.IndexByte(chunk, '\n')
+					if nl < 0 {
+						if len(pendingLine)+len(chunk) <= maxSSEInspectLineBytes {
+							pendingLine = append(pendingLine, chunk...)
+						} else {
+							pendingLine = pendingLine[:0]
+						}
+						break
+					}
+					var line []byte
+					if len(pendingLine) > 0 {
+						if len(pendingLine)+nl <= maxSSEInspectLineBytes {
+							pendingLine = append(pendingLine, chunk[:nl]...)
+							line = pendingLine
+						}
+						chunk = chunk[nl+1:]
+						if line != nil && checkSSELine(line) {
+							return
+						}
+						pendingLine = pendingLine[:0]
+						continue
+					}
+					line = chunk[:nl]
+					chunk = chunk[nl+1:]
+					if checkSSELine(line) {
+						return
+					}
+				}
+			}
 		}
 		if err != nil {
+			if timedOut() {
+				h.applyStreamIdleCooldown(slot, activeModel, idleTimeout)
+			} else if isSSE && len(pendingLine) > 0 {
+				checkSSELine(pendingLine)
+			}
 			return
 		}
 	}

@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"gemini-router/pool"
+	"gemini-router/proxy"
 )
 
 const (
@@ -109,16 +110,29 @@ type Manager struct {
 	modelsMu      sync.Mutex
 	cachedModels  []string
 	modelsUpdated time.Time
+
+	streamIdleTimeout time.Duration
 }
 
 // NewManager creates a new orchestrator Manager backed by the given key pool.
 func NewManager(p *pool.Pool) *Manager {
 	return &Manager{
-		pool:    p,
-		baseURL: defaultGeminiBaseURL,
-		runs:    make(map[string]*runState),
-		subs:    make(map[uint64]*subscriber),
+		pool:              p,
+		baseURL:           defaultGeminiBaseURL,
+		runs:              make(map[string]*runState),
+		subs:              make(map[uint64]*subscriber),
+		streamIdleTimeout: proxy.DefaultStreamIdleTimeout,
 	}
+}
+
+func (m *Manager) getStreamIdleTimeout() time.Duration {
+	m.mu.RLock()
+	d := m.streamIdleTimeout
+	m.mu.RUnlock()
+	if d <= 0 {
+		return proxy.DefaultStreamIdleTimeout
+	}
+	return d
 }
 
 // SetBaseURL overrides the Gemini API base URL (used for testing with httptest.Server).
@@ -582,9 +596,11 @@ func (m *Manager) SendMessage(ctx context.Context, runID, agentID string, req Fo
 	ag.cancelRequested = false
 	ag.doneCh = make(chan struct{})
 
-	r.status = RunRunning
-	r.finishedAt = nil
-	r.doneCh = make(chan struct{})
+	if r.status != RunRunning {
+		r.status = RunRunning
+		r.finishedAt = nil
+		r.doneCh = make(chan struct{})
+	}
 	doneCh := ag.doneCh
 	m.mu.Unlock()
 
@@ -636,9 +652,11 @@ func (m *Manager) RetryAgent(ctx context.Context, runID, agentID string, req Ret
 	ag.cancelRequested = false
 	ag.doneCh = make(chan struct{})
 
-	r.status = RunRunning
-	r.finishedAt = nil
-	r.doneCh = make(chan struct{})
+	if r.status != RunRunning {
+		r.status = RunRunning
+		r.finishedAt = nil
+		r.doneCh = make(chan struct{})
+	}
 	doneCh := ag.doneCh
 	m.mu.Unlock()
 
@@ -729,8 +747,11 @@ func (m *Manager) runAgent(r *runState, ag *agentState, preferredSlot int) {
 		ag.startedAt = &now
 	}
 	doneCh := ag.doneCh
+	model := ag.model
 	agentLabel := fmt.Sprintf("%s/%s", r.id, ag.id)
 	m.mu.Unlock()
+
+	mb := m.pool.ModelBreaker()
 
 	var currentSlot *pool.Slot
 	releaseCurrent := func(cooldown time.Duration) {
@@ -759,9 +780,24 @@ func (m *Manager) runAgent(r *runState, ag *agentState, preferredSlot int) {
 
 	tried := make(map[int]bool)
 
-	for attempt := 1; attempt <= maxAgentAttempts; attempt++ {
+	// Allow agent to try up to 10 distinct keys (or at least maxAgentAttempts) instead of failing
+	// after only 4 keys when a 20-key pool hits transient 429s.
+	maxAttempts := maxAgentAttempts
+	if poolSize := len(m.pool.SnapshotSlots()); poolSize > maxAttempts {
+		maxAttempts = poolSize
+		if maxAttempts > 12 {
+			maxAttempts = 12
+		}
+	}
+
+	for attempt := 1; attempt <= maxAttempts; attempt++ {
 		if agCtx.Err() != nil {
 			m.setAgentTerminal(r, ag, AgentCanceled, "canceled")
+			return
+		}
+
+		if !mb.Allow(model) {
+			m.setAgentTerminal(r, ag, AgentFailed, fmt.Sprintf("model circuit breaker open for %s", model))
 			return
 		}
 
@@ -769,17 +805,17 @@ func (m *Manager) runAgent(r *runState, ag *agentState, preferredSlot int) {
 
 		var slot *pool.Slot
 		if attempt == 1 && preferredSlot >= 0 && !tried[preferredSlot] {
-			if s, ok := m.pool.ReserveSpecificSlot(preferredSlot, agentLabel); ok {
+			if s, ok := m.pool.ReserveSpecificSlotForModel(preferredSlot, agentLabel, model); ok {
 				slot = s
 			}
 		}
 		if slot == nil {
 			var err error
-			slot, err = m.pool.ReserveFreeSlot(agCtx, agentLabel, tried)
+			slot, err = m.pool.ReserveFreeSlotForModel(agCtx, agentLabel, model, tried)
 			if err != nil && errors.Is(err, pool.ErrAllKeysExhausted) && !errors.Is(err, pool.ErrPermanentPoolExhausted) && len(tried) > 0 {
 				// All live keys were already tried in this agent's cycle; clear tried and wait for short cooldowns.
 				tried = make(map[int]bool)
-				slot, err = m.pool.ReserveFreeSlot(agCtx, agentLabel, tried)
+				slot, err = m.pool.ReserveFreeSlotForModel(agCtx, agentLabel, model, tried)
 			}
 			if err != nil {
 				if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
@@ -796,7 +832,9 @@ func (m *Manager) runAgent(r *runState, ag *agentState, preferredSlot int) {
 
 		turnText, retryable, cooldown, errMsg := m.executeTurn(agCtx, r.id, ag, slot)
 		if errMsg == "" {
-			// Success!
+			// Success! Reset consecutive 429 count and model breaker for this slot and model.
+			m.pool.MarkSuccessForModel(slot, model)
+			mb.RecordSuccess(model)
 			releaseCurrent(pool.MicroCooldownDuration)
 
 			m.mu.Lock()
@@ -838,7 +876,7 @@ func (m *Manager) runAgent(r *runState, ag *agentState, preferredSlot int) {
 			return
 		}
 
-		if !retryable || attempt == maxAgentAttempts {
+		if !retryable || attempt == maxAttempts {
 			m.setAgentTerminal(r, ag, AgentFailed, errMsg)
 			return
 		}
@@ -913,7 +951,7 @@ func (m *Manager) executeTurn(ctx context.Context, runID string, ag *agentState,
 		errBody, _ := io.ReadAll(io.LimitReader(resp.Body, 64*1024))
 		respHeader := resp.Header.Clone()
 		retryAfter := strings.TrimSpace(respHeader.Get("Retry-After"))
-		cdInfo := m.pool.Handle429Ex(slot, respHeader, errBody)
+		cdInfo := m.pool.Handle429ForModel(slot, model, respHeader, errBody)
 		snippet := strings.Join(strings.Fields(string(errBody)), " ")
 		if len(snippet) > 200 {
 			snippet = snippet[:200] + "..."
@@ -935,6 +973,9 @@ func (m *Manager) executeTurn(ctx context.Context, runID string, ag *agentState,
 	if status == http.StatusServiceUnavailable || status == http.StatusLocked {
 		errBody, _ := io.ReadAll(io.LimitReader(resp.Body, 32*1024))
 		m.pool.MarkShortCooldown(slot, status, string(errBody))
+		if pool.IsModelUnavailableStatus(status) {
+			m.pool.ModelBreaker().RecordModelFailure(model, slot.Index, false)
+		}
 		return "", true, 0, fmt.Sprintf("HTTP %d", status)
 	}
 
@@ -949,6 +990,9 @@ func (m *Manager) executeTurn(ctx context.Context, runID string, ag *agentState,
 			m.pool.MarkDead(slot, fmt.Sprintf("HTTP %d: invalid or disabled API key", status))
 			return "", true, 0, fmt.Sprintf("HTTP %d invalid key", status)
 		}
+		if pool.ShouldTripImmediate(status, errBody) {
+			m.pool.ModelBreaker().RecordModelFailure(model, slot.Index, true)
+		}
 		snippet := strings.TrimSpace(string(errBody))
 		if len(snippet) > 400 {
 			snippet = snippet[:400] + "..."
@@ -958,10 +1002,21 @@ func (m *Manager) executeTurn(ctx context.Context, runID string, ag *agentState,
 
 	if status < 200 || status >= 300 {
 		errBody, _ := io.ReadAll(io.LimitReader(resp.Body, 64*1024))
+		if pool.IsModelUnavailableStatus(status) {
+			m.pool.ModelBreaker().RecordModelFailure(model, slot.Index, pool.ShouldTripImmediate(status, errBody))
+		}
 		return "", false, pool.MicroCooldownDuration, fmt.Sprintf("HTTP %d: %s", status, strings.TrimSpace(string(errBody)))
 	}
 
-	// Stream SSE chunks
+	// Stream SSE chunks with idle timeout protection.
+	idleTimeout := m.getStreamIdleTimeout()
+	var timedOut atomic.Bool
+	idleTimer := time.AfterFunc(idleTimeout, func() {
+		timedOut.Store(true)
+		_ = resp.Body.Close()
+	})
+	defer idleTimer.Stop()
+
 	var turnBuf strings.Builder
 	var rawFallback strings.Builder
 	sawDataPrefix := false
@@ -970,6 +1025,7 @@ func (m *Manager) executeTurn(ctx context.Context, runID string, ag *agentState,
 	scanner.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
 
 	for scanner.Scan() {
+		idleTimer.Reset(idleTimeout)
 		if ctx.Err() != nil {
 			return "", false, pool.MicroCooldownDuration, ctx.Err().Error()
 		}
@@ -985,6 +1041,10 @@ func (m *Manager) executeTurn(ctx context.Context, runID string, ag *agentState,
 		dataStr := strings.TrimSpace(strings.TrimPrefix(trimmed, "data:"))
 		if dataStr == "" || dataStr == "[DONE]" {
 			continue
+		}
+
+		if inBandErr, ok := proxy.DetectInBandSSEError([]byte(dataStr)); ok {
+			return m.handleInBandSSEError(slot, model, inBandErr, turnBuf.Len() == 0)
 		}
 
 		delta := extractTextFromGeminiJSON([]byte(dataStr))
@@ -1006,12 +1066,17 @@ func (m *Manager) executeTurn(ctx context.Context, runID string, ag *agentState,
 		})
 	}
 
+	if timedOut.Load() {
+		m.pool.MarkNetworkError(slot, errors.New("stream idle timeout"))
+		return "", turnBuf.Len() == 0, pool.NetworkCooldownDuration, fmt.Sprintf("stream idle timeout after %s", idleTimeout)
+	}
+
 	if err := scanner.Err(); err != nil {
 		if ctx.Err() != nil {
 			return "", false, pool.MicroCooldownDuration, ctx.Err().Error()
 		}
 		m.pool.MarkNetworkError(slot, err)
-		return "", true, pool.NetworkCooldownDuration, "stream read error: " + err.Error()
+		return "", turnBuf.Len() == 0, pool.NetworkCooldownDuration, "stream read error: " + err.Error()
 	}
 
 	// Fallback if mock or upstream returned plain JSON instead of SSE
@@ -1031,6 +1096,39 @@ func (m *Manager) executeTurn(ctx context.Context, runID string, ag *agentState,
 	}
 
 	return turnBuf.String(), false, pool.MicroCooldownDuration, ""
+}
+
+func (m *Manager) handleInBandSSEError(slot *pool.Slot, model string, inBandErr proxy.InBandStreamError, canRetry bool) (string, bool, time.Duration, string) {
+	msg := strings.TrimSpace(inBandErr.Message)
+	if msg == "" {
+		msg = inBandErr.Status
+	}
+	errMsg := fmt.Sprintf("in-band SSE error (code=%d status=%s): %s", inBandErr.Code, inBandErr.Status, msg)
+
+	switch inBandErr.Code {
+	case http.StatusTooManyRequests:
+		m.pool.Handle429ForModel(slot, model, nil, inBandErr.Raw)
+		return "", canRetry, 0, errMsg
+	case http.StatusServiceUnavailable:
+		m.pool.MarkShortCooldown(slot, inBandErr.Code, msg)
+		m.pool.ModelBreaker().RecordModelFailure(model, slot.Index, false)
+		return "", canRetry, 0, errMsg
+	case http.StatusNotFound:
+		m.pool.ModelBreaker().RecordModelFailure(model, slot.Index, true)
+		return "", false, pool.MicroCooldownDuration, errMsg
+	case http.StatusForbidden:
+		if isInvalidKeyError(inBandErr.Code, inBandErr.Raw) {
+			m.pool.MarkDead(slot, errMsg)
+		}
+		return "", canRetry, 0, errMsg
+	case http.StatusInternalServerError, http.StatusBadGateway, http.StatusGatewayTimeout:
+		return "", canRetry, 200 * time.Millisecond, errMsg
+	default:
+		if pool.ShouldTripImmediate(inBandErr.Code, inBandErr.Raw) {
+			m.pool.ModelBreaker().RecordModelFailure(model, slot.Index, true)
+		}
+		return "", false, pool.MicroCooldownDuration, errMsg
+	}
 }
 
 func (m *Manager) clientForSlot(slot *pool.Slot) *http.Client {

@@ -22,10 +22,23 @@ var (
 const (
 	RPMCooldownDuration     = 50 * time.Second
 	NetworkCooldownDuration = 15 * time.Second
+	ProxyCooldownDuration   = 30 * time.Second
+	maxProxyCooldownEntries = 2048
 	MicroCooldownDuration   = 1250 * time.Millisecond
 	minRetryCooldown        = 5 * time.Second
 	maxRetryCooldown        = 5 * time.Minute
 )
+
+// ModelCooldown holds per-model rate-limit/daily-quota state for a single Slot.
+// Google AI Studio enforces RPM/RPD quotas independently per model, so exhausting
+// one model on a key must not block other models on that same key.
+type ModelCooldown struct {
+	Until          time.Time
+	DailyBlocked   bool
+	Consecutive429 int
+	Reason         string
+	LastError      string
+}
 
 // Slot represents a single Gemini API key deterministically bound to a proxy.
 type Slot struct {
@@ -42,7 +55,8 @@ type Slot struct {
 	BanKind            string // "", "cooldown", "daily", "dead"
 	BanReason          string
 	LastError          string
-	Consecutive429     int       // Consecutive 429 RPM occurrences for exponential backoff
+	Consecutive429     int                       // Consecutive 429 RPM occurrences for exponential backoff (legacy/global)
+	ModelCooldowns     map[string]*ModelCooldown // Per-model 429/daily quota cooldowns (keyed by lowercased model ID)
 	InUse              bool
 	ReservedBy         string
 	LeaseSessionID     string
@@ -90,23 +104,29 @@ type Pool struct {
 	keysPath    string
 	proxiesPath string
 
-	mu            sync.Mutex
-	slots         []*Slot
-	proxies       []string
-	nextIdx       int
-	leaseTTL      time.Duration
-	sessions      map[string]*SessionLease
-	totalRequests atomic.Int64
+	mu             sync.Mutex
+	slots          []*Slot
+	proxies        []string
+	proxyCooldowns map[string]time.Time // proxyURL -> cooldown deadline for dead egresses
+	nextIdx        int
+	leaseTTL       time.Duration
+	sessions       map[string]*SessionLease
+	modelBreaker   *ModelBreaker
+	waitCh         chan struct{} // closed and replaced whenever a slot becomes available
+	totalRequests  atomic.Int64
 }
 
 // NewPool initializes a Pool from keys.txt and proxies.txt.
 // Missing files are created as empty files so the UI can populate them.
 func NewPool(keysPath, proxiesPath string) (*Pool, error) {
 	p := &Pool{
-		keysPath:    keysPath,
-		proxiesPath: proxiesPath,
-		leaseTTL:    loadSessionLeaseTTL(),
-		sessions:    make(map[string]*SessionLease),
+		keysPath:       keysPath,
+		proxiesPath:    proxiesPath,
+		leaseTTL:       loadSessionLeaseTTL(),
+		sessions:       make(map[string]*SessionLease),
+		proxyCooldowns: make(map[string]time.Time),
+		modelBreaker:   NewModelBreaker(),
+		waitCh:         make(chan struct{}),
 	}
 	if err := p.ensureFile(keysPath); err != nil {
 		return nil, err
@@ -162,10 +182,11 @@ func (p *Pool) Reload() error {
 
 	p.mu.Lock()
 	oldSlots := p.slots
-	p.reconcileSessionsOnReloadLocked(slots)
+	p.preserveStateAndSessionsOnReloadLocked(slots)
 	p.slots = slots
 	p.proxies = proxies
 	p.nextIdx = 0
+	p.notifyWaitersLocked()
 	p.mu.Unlock()
 
 	closeIdleSlotConnections(oldSlots)
@@ -192,10 +213,11 @@ func (p *Pool) SaveAndReload(keysText, proxiesText string) error {
 
 	p.mu.Lock()
 	oldSlots := p.slots
-	p.reconcileSessionsOnReloadLocked(slots)
+	p.preserveStateAndSessionsOnReloadLocked(slots)
 	p.slots = slots
 	p.proxies = proxies
 	p.nextIdx = 0
+	p.notifyWaitersLocked()
 	p.mu.Unlock()
 
 	closeIdleSlotConnections(oldSlots)
@@ -222,23 +244,103 @@ func closeIdleSlotConnections(slots []*Slot) {
 	}
 }
 
-func (p *Pool) reconcileSessionsOnReloadLocked(newSlots []*Slot) {
+// ModelBreaker returns the pool's shared per-model circuit breaker.
+func (p *Pool) ModelBreaker() *ModelBreaker {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.modelBreaker == nil {
+		p.modelBreaker = NewModelBreaker()
+	}
+	return p.modelBreaker
+}
+
+// notifyWaitersLocked wakes all goroutines waiting for a slot to become available.
+// Callers must hold p.mu.
+func (p *Pool) notifyWaitersLocked() {
+	if p.waitCh != nil {
+		close(p.waitCh)
+	}
+	p.waitCh = make(chan struct{})
+}
+
+func (p *Pool) waiterChan() <-chan struct{} {
+	p.mu.Lock()
+	if p.waitCh == nil {
+		p.waitCh = make(chan struct{})
+	}
+	ch := p.waitCh
+	p.mu.Unlock()
+	return ch
+}
+
+// preserveStateAndSessionsOnReloadLocked transfers cooldowns, dead flags, per-model
+// cooldowns, and session leases from old slots to new slots matched by API key (not index).
+func (p *Pool) preserveStateAndSessionsOnReloadLocked(newSlots []*Slot) {
+	oldByKey := make(map[string]*Slot, len(p.slots))
+	oldSlotByIdx := make(map[int]*Slot, len(p.slots))
+	for _, os := range p.slots {
+		if os == nil {
+			continue
+		}
+		oldSlotByIdx[os.Index] = os
+		if os.Key != "" {
+			oldByKey[os.Key] = os
+		}
+	}
+
+	newSlotByKey := make(map[string]*Slot, len(newSlots))
+	for _, ns := range newSlots {
+		if ns == nil || ns.Key == "" {
+			continue
+		}
+		newSlotByKey[ns.Key] = ns
+		if os, ok := oldByKey[ns.Key]; ok {
+			ns.CooldownUntil = os.CooldownUntil
+			ns.MicroCooldownUntil = os.MicroCooldownUntil
+			ns.ErrorCooldownUntil = os.ErrorCooldownUntil
+			ns.DailyBlocked = os.DailyBlocked
+			ns.Dead = os.Dead
+			ns.BanKind = os.BanKind
+			ns.BanReason = os.BanReason
+			ns.LastError = os.LastError
+			ns.Consecutive429 = os.Consecutive429
+			if len(os.ModelCooldowns) > 0 {
+				ns.ModelCooldowns = make(map[string]*ModelCooldown, len(os.ModelCooldowns))
+				for m, mc := range os.ModelCooldowns {
+					if mc == nil {
+						continue
+					}
+					cp := *mc
+					ns.ModelCooldowns[m] = &cp
+				}
+			}
+		}
+	}
+
 	if p.sessions == nil {
 		p.sessions = make(map[string]*SessionLease)
 		return
 	}
 	for sid, l := range p.sessions {
-		if l.SlotIndex < 0 || l.SlotIndex >= len(p.slots) || l.SlotIndex >= len(newSlots) {
+		if l == nil {
 			delete(p.sessions, sid)
 			continue
 		}
-		oldSlot := p.slots[l.SlotIndex]
-		newSlot := newSlots[l.SlotIndex]
-		if oldSlot.Key != newSlot.Key {
+		if l.SlotIndex < 0 {
+			continue
+		}
+		os, ok := oldSlotByIdx[l.SlotIndex]
+		if !ok || os == nil {
 			delete(p.sessions, sid)
 			continue
 		}
-		newSlot.LeaseSessionID = sid
+		ns, exists := newSlotByKey[os.Key]
+		if !exists {
+			delete(p.sessions, sid)
+			continue
+		}
+		l.SlotIndex = ns.Index
+		ns.LeaseSessionID = sid
 	}
 }
 
@@ -323,8 +425,15 @@ func (p *Pool) GetRawFiles() (string, string, error) {
 // If all valid slots are currently in-use or in cooldown, it polls every 150-200ms
 // until a slot becomes available or ctx is canceled.
 func (p *Pool) AcquireSlot(ctx context.Context, excluded map[int]bool) (*Slot, func(), error) {
-	ticker := time.NewTicker(175 * time.Millisecond)
-	defer ticker.Stop()
+	return p.AcquireSlotForModel(ctx, "", excluded)
+}
+
+// AcquireSlotForModel picks an available slot considering per-model cooldowns and per-proxy health.
+// Uses a broadcast waiter channel so freed slots wake waiting requests immediately instead of waiting
+// for a 175ms tick (while still keeping a fallback timer for expiring cooldowns).
+func (p *Pool) AcquireSlotForModel(ctx context.Context, model string, excluded map[int]bool) (*Slot, func(), error) {
+	timer := time.NewTimer(175 * time.Millisecond)
+	defer timer.Stop()
 
 	lastWaitLog := time.Time{}
 
@@ -333,7 +442,8 @@ func (p *Pool) AcquireSlot(ctx context.Context, excluded map[int]bool) (*Slot, f
 			return nil, nil, err
 		}
 
-		slot, acquireErr := p.tryAcquire(excluded)
+		waitCh := p.waiterChan()
+		slot, acquireErr := p.tryAcquireForModel(model, excluded)
 		if slot != nil {
 			return slot, p.releaseOnce(slot), nil
 		}
@@ -347,10 +457,19 @@ func (p *Pool) AcquireSlot(ctx context.Context, excluded map[int]bool) (*Slot, f
 			lastWaitLog = time.Now()
 		}
 
+		if !timer.Stop() {
+			select {
+			case <-timer.C:
+			default:
+			}
+		}
+		timer.Reset(175 * time.Millisecond)
+
 		select {
 		case <-ctx.Done():
 			return nil, nil, ctx.Err()
-		case <-ticker.C:
+		case <-waitCh:
+		case <-timer.C:
 		}
 	}
 }
@@ -365,13 +484,17 @@ func (p *Pool) releaseOnce(slot *Slot) func() {
 }
 
 func (p *Pool) tryAcquire(excluded map[int]bool) (*Slot, error) {
+	return p.tryAcquireForModel("", excluded)
+}
+
+func (p *Pool) tryAcquireForModel(model string, excluded map[int]bool) (*Slot, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
 	now := time.Now()
 	p.cleanupExpiredSessionsLocked(now)
 
-	slot, err := p.pickSlotForAcquireLocked(now, excluded, true)
+	slot, err := p.pickSlotForAcquireModelLocked(model, now, excluded, true)
 	if slot != nil {
 		slot.InUse = true
 		p.totalRequests.Add(1)
@@ -384,15 +507,21 @@ func (p *Pool) tryAcquire(excluded map[int]bool) (*Slot, error) {
 // Unlike AcquireSlot, it marks ReservedBy so neither other agents nor regular /v1beta/ or /v1/
 // requests can use this key until ReleaseReservedSlot is called.
 func (p *Pool) ReserveFreeSlot(ctx context.Context, agentID string, excluded map[int]bool) (*Slot, error) {
-	ticker := time.NewTicker(175 * time.Millisecond)
-	defer ticker.Stop()
+	return p.ReserveFreeSlotForModel(ctx, agentID, "", excluded)
+}
+
+// ReserveFreeSlotForModel reserves a free slot respecting per-model cooldowns and per-proxy health.
+func (p *Pool) ReserveFreeSlotForModel(ctx context.Context, agentID, model string, excluded map[int]bool) (*Slot, error) {
+	timer := time.NewTimer(175 * time.Millisecond)
+	defer timer.Stop()
 
 	for {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
 
-		slot, err := p.TryReserveSlot(agentID, excluded)
+		waitCh := p.waiterChan()
+		slot, err := p.TryReserveSlotForModel(agentID, model, excluded)
 		if slot != nil {
 			return slot, nil
 		}
@@ -400,10 +529,19 @@ func (p *Pool) ReserveFreeSlot(ctx context.Context, agentID string, excluded map
 			return nil, err
 		}
 
+		if !timer.Stop() {
+			select {
+			case <-timer.C:
+			default:
+			}
+		}
+		timer.Reset(175 * time.Millisecond)
+
 		select {
 		case <-ctx.Done():
 			return nil, ctx.Err()
-		case <-ticker.C:
+		case <-waitCh:
+		case <-timer.C:
 		}
 	}
 }
@@ -411,6 +549,11 @@ func (p *Pool) ReserveFreeSlot(ctx context.Context, agentID string, excluded map
 // TryReserveSlot attempts a single non-blocking reservation of a free slot for agentID.
 // Returns (nil, nil) if live eligible keys exist but are currently busy or in cooldown.
 func (p *Pool) TryReserveSlot(agentID string, excluded map[int]bool) (*Slot, error) {
+	return p.TryReserveSlotForModel(agentID, "", excluded)
+}
+
+// TryReserveSlotForModel attempts a single non-blocking reservation for agentID and model.
+func (p *Pool) TryReserveSlotForModel(agentID, model string, excluded map[int]bool) (*Slot, error) {
 	if agentID == "" {
 		agentID = "agent"
 	}
@@ -425,6 +568,7 @@ func (p *Pool) TryReserveSlot(agentID string, excluded map[int]bool) (*Slot, err
 
 	now := time.Now()
 	p.cleanupExpiredSessionsLocked(now)
+	normModel := normalizeModelKey(model)
 	liveCount := 0
 	dailyBlockedCount := 0
 	eligibleCount := 0
@@ -438,7 +582,7 @@ func (p *Pool) TryReserveSlot(agentID string, excluded map[int]bool) (*Slot, err
 			continue
 		}
 		liveCount++
-		if slot.DailyBlocked && now.Before(slot.ErrorCooldownUntil) {
+		if p.isSlotDailyBlockedForModelLocked(slot, normModel, now) {
 			dailyBlockedCount++
 		}
 
@@ -447,7 +591,7 @@ func (p *Pool) TryReserveSlot(agentID string, excluded map[int]bool) (*Slot, err
 		}
 		eligibleCount++
 
-		if now.Before(p.slotCooldownUntilLocked(slot)) {
+		if p.isSlotUnavailableForModelLocked(slot, normModel, now) {
 			continue
 		}
 
@@ -455,9 +599,7 @@ func (p *Pool) TryReserveSlot(agentID string, excluded map[int]bool) (*Slot, err
 			continue
 		}
 
-		if slot.DailyBlocked {
-			slot.DailyBlocked = false
-		}
+		p.clearExpiredDailyFlagLocked(slot, normModel, now)
 
 		slot.ReservedBy = agentID
 		p.nextIdx = (idx + 1) % n
@@ -483,7 +625,7 @@ func (p *Pool) TryReserveSlot(agentID string, excluded map[int]bool) (*Slot, err
 		if excluded != nil && excluded[slot.Index] {
 			continue
 		}
-		if now.Before(p.slotCooldownUntilLocked(slot)) {
+		if p.isSlotUnavailableForModelLocked(slot, normModel, now) {
 			continue
 		}
 		if slot.LeaseSessionID == "" {
@@ -507,9 +649,7 @@ func (p *Pool) TryReserveSlot(agentID string, excluded map[int]bool) (*Slot, err
 			delete(p.sessions, victimLease.SessionID)
 			victimSlot.LeaseSessionID = ""
 		}
-		if victimSlot.DailyBlocked {
-			victimSlot.DailyBlocked = false
-		}
+		p.clearExpiredDailyFlagLocked(victimSlot, normModel, now)
 		victimSlot.ReservedBy = agentID
 		p.nextIdx = (victimSlot.Index + 1) % n
 		p.totalRequests.Add(1)
@@ -520,6 +660,11 @@ func (p *Pool) TryReserveSlot(agentID string, excluded map[int]bool) (*Slot, err
 
 // ReserveSpecificSlot attempts to reserve a specific slot by index if it is currently free and alive.
 func (p *Pool) ReserveSpecificSlot(slotIndex int, agentID string) (*Slot, bool) {
+	return p.ReserveSpecificSlotForModel(slotIndex, agentID, "")
+}
+
+// ReserveSpecificSlotForModel attempts to reserve a specific slot if it is free for model and proxy is healthy.
+func (p *Pool) ReserveSpecificSlotForModel(slotIndex int, agentID, model string) (*Slot, bool) {
 	if agentID == "" {
 		agentID = "agent"
 	}
@@ -534,12 +679,11 @@ func (p *Pool) ReserveSpecificSlot(slotIndex int, agentID string) (*Slot, bool) 
 		return nil, false
 	}
 	slot := p.slots[slotIndex]
-	if slot.Dead || slot.InUse || slot.ReservedBy != "" || slot.LeaseSessionID != "" || now.Before(p.slotCooldownUntilLocked(slot)) {
+	normModel := normalizeModelKey(model)
+	if slot.Dead || slot.InUse || slot.ReservedBy != "" || slot.LeaseSessionID != "" || p.isSlotUnavailableForModelLocked(slot, normModel, now) {
 		return nil, false
 	}
-	if slot.DailyBlocked {
-		slot.DailyBlocked = false
-	}
+	p.clearExpiredDailyFlagLocked(slot, normModel, now)
 	slot.ReservedBy = agentID
 	p.totalRequests.Add(1)
 	return slot, true
@@ -563,6 +707,7 @@ func (p *Pool) ReleaseReservedSlot(slot *Slot, cooldown time.Duration) {
 			slot.CooldownUntil = minCooldown
 		}
 	}
+	p.notifyWaitersLocked()
 }
 
 // ReleaseSlot unlocks the slot and applies an optional micro-cooldown duration.
@@ -583,6 +728,7 @@ func (p *Pool) ReleaseSlot(slot *Slot, cooldown time.Duration) {
 			slot.CooldownUntil = minCooldown
 		}
 	}
+	p.notifyWaitersLocked()
 }
 
 // NextSlot picks the next available live slot using thread-safe round-robin (legacy helper).
@@ -648,6 +794,12 @@ type CooldownInfo struct {
 // Handle429Ex classifies HTTP 429 response, logs exact details, and applies smart cooldown/ban.
 // It accepts optional http.Header (or nil) and returns a snapshot of the applied cooldown.
 func (p *Pool) Handle429Ex(slot *Slot, header http.Header, body []byte) CooldownInfo {
+	return p.Handle429ForModel(slot, "", header, body)
+}
+
+// Handle429ForModel classifies HTTP 429 and applies cooldown either per-model (when model != "")
+// or globally on the slot (when model == ""). Adds ±15% jitter to prevent thundering herd wakeups.
+func (p *Pool) Handle429ForModel(slot *Slot, model string, header http.Header, body []byte) CooldownInfo {
 	if slot == nil {
 		return CooldownInfo{}
 	}
@@ -655,7 +807,55 @@ func (p *Pool) Handle429Ex(slot *Slot, header http.Header, body []byte) Cooldown
 	defer p.mu.Unlock()
 
 	now := time.Now()
-	res := Classify429(header, body, slot.Consecutive429, now)
+	normModel := normalizeModelKey(model)
+
+	consec := slot.Consecutive429
+	if normModel != "" && slot.ModelCooldowns != nil {
+		if mc := slot.ModelCooldowns[normModel]; mc != nil {
+			consec = mc.Consecutive429
+		} else {
+			consec = 0
+		}
+	} else if normModel != "" {
+		consec = 0
+	}
+
+	res := Classify429(header, body, consec, now)
+
+	// Per-model path: do not poison the entire key for other models.
+	if normModel != "" {
+		if slot.ModelCooldowns == nil {
+			slot.ModelCooldowns = make(map[string]*ModelCooldown)
+		}
+		mc := slot.ModelCooldowns[normModel]
+		if mc == nil {
+			mc = &ModelCooldown{}
+			slot.ModelCooldowns[normModel] = mc
+		}
+		if res.Kind == RateLimitDaily {
+			mc.DailyBlocked = true
+			mc.Until = res.DailyResetAt
+			mc.Reason = res.Reason
+			mc.LastError = fmt.Sprintf("429 daily quota exhausted on %s (frozen until %s UTC): %s", normModel, res.DailyResetAt.Format("15:04"), res.Reason)
+			slot.LastError = mc.LastError
+			p.detachSlotLeaseLocked(slot, "429 daily quota ("+normModel+")")
+			log.Printf("[429 BAN] Slot #%d (%s) model=%s: DAILY QUOTA EXHAUSTED | Until: %s UTC | Reason: %s | Body: %s",
+				slot.Index, maskKey(slot.Key), normModel, res.DailyResetAt.Format("15:04"), res.Reason, res.Snippet)
+			return CooldownInfo{Daily: true, Until: mc.Until}
+		}
+		mc.DailyBlocked = false
+		mc.Consecutive429++
+		cooldown := ApplyCooldownJitter(res.Cooldown)
+		until := now.Add(cooldown)
+		mc.Until = until
+		mc.Reason = res.Reason
+		mc.LastError = fmt.Sprintf("429 RPM/TPM rate limit on %s (cooldown %s): %s", normModel, cooldown.Round(time.Second), res.Reason)
+		slot.LastError = mc.LastError
+		p.detachSlotLeaseLocked(slot, "429 rate limit ("+normModel+")")
+		log.Printf("[429 COOLDOWN] Slot #%d (%s) model=%s: SHORT COOLDOWN (%s) | Step: %d | Retry-After: %q | Reason: %s | Body: %s",
+			slot.Index, maskKey(slot.Key), normModel, cooldown.Round(time.Second), mc.Consecutive429, res.RetryAfter, res.Reason, res.Snippet)
+		return CooldownInfo{Until: until}
+	}
 
 	if res.Kind == RateLimitDaily {
 		slot.DailyBlocked = true
@@ -673,13 +873,14 @@ func (p *Pool) Handle429Ex(slot *Slot, header http.Header, body []byte) Cooldown
 	slot.BanKind = "cooldown"
 	slot.BanReason = res.Reason
 	slot.Consecutive429++
-	until := now.Add(res.Cooldown)
+	cooldown := ApplyCooldownJitter(res.Cooldown)
+	until := now.Add(cooldown)
 	slot.ErrorCooldownUntil = until
 	slot.CooldownUntil = until
-	slot.LastError = fmt.Sprintf("429 RPM/TPM rate limit (cooldown %s): %s", res.Cooldown.Round(time.Second), res.Reason)
+	slot.LastError = fmt.Sprintf("429 RPM/TPM rate limit (cooldown %s): %s", cooldown.Round(time.Second), res.Reason)
 	p.detachSlotLeaseLocked(slot, "429 rate limit")
 	log.Printf("[429 COOLDOWN] Slot #%d (%s): SHORT COOLDOWN (%s) | Step: %d | Retry-After: %q | Reason: %s | Body: %s",
-		slot.Index, maskKey(slot.Key), res.Cooldown.Round(time.Second), slot.Consecutive429, res.RetryAfter, res.Reason, res.Snippet)
+		slot.Index, maskKey(slot.Key), cooldown.Round(time.Second), slot.Consecutive429, res.RetryAfter, res.Reason, res.Snippet)
 	return CooldownInfo{Until: until}
 }
 
@@ -743,6 +944,147 @@ func (p *Pool) MarkNetworkError(slot *Slot, err error) {
 	}
 }
 
+// MarkHeaderTimeout applies a cooldown only to this slot after an upstream response-header
+// timeout (e.g. a slow thinking request). Unlike MarkNetworkError, it does NOT park the
+// shared proxy and does NOT close idle connections used by other slots on the same proxy.
+func (p *Pool) MarkHeaderTimeout(slot *Slot, err error) {
+	if slot == nil {
+		return
+	}
+	p.mu.Lock()
+	until := time.Now().Add(NetworkCooldownDuration)
+	if until.After(slot.ErrorCooldownUntil) {
+		slot.ErrorCooldownUntil = until
+	}
+	if until.After(slot.CooldownUntil) {
+		slot.CooldownUntil = until
+	}
+	slot.BanKind = "cooldown"
+	if err != nil {
+		slot.BanReason = err.Error()
+		slot.LastError = err.Error()
+	} else {
+		slot.BanReason = "upstream header timeout"
+		slot.LastError = "upstream header timeout"
+	}
+	p.detachSlotLeaseLocked(slot, "header timeout")
+	p.mu.Unlock()
+}
+
+// MarkProxyError records a transport/dial failure for a slot's proxy so every slot sharing
+// that dead proxy skips it until ProxyCooldownDuration elapses. The cooldown window is only
+// extended, never shortened, so concurrent failures cannot race the deadline backwards.
+func (p *Pool) MarkProxyError(slot *Slot, err error) {
+	if slot == nil {
+		return
+	}
+	p.MarkNetworkError(slot, err)
+
+	p.mu.Lock()
+	proxyURL := strings.TrimSpace(slot.Proxy)
+	if proxyURL != "" {
+		p.parkProxyCoolingLocked(proxyURL, ProxyCooldownDuration, time.Now())
+	}
+	p.mu.Unlock()
+}
+
+func (p *Pool) parkProxyCoolingLocked(proxyURL string, d time.Duration, now time.Time) {
+	if proxyURL == "" || d <= 0 {
+		return
+	}
+	if p.proxyCooldowns == nil {
+		p.proxyCooldowns = make(map[string]time.Time)
+	}
+	until := now.Add(d)
+	if cur, ok := p.proxyCooldowns[proxyURL]; ok && cur.After(until) {
+		return
+	}
+	if len(p.proxyCooldowns) >= maxProxyCooldownEntries {
+		for k, exp := range p.proxyCooldowns {
+			if !now.Before(exp) {
+				delete(p.proxyCooldowns, k)
+			}
+		}
+		if len(p.proxyCooldowns) >= maxProxyCooldownEntries {
+			var oldestKey string
+			var oldestTime time.Time
+			for k, exp := range p.proxyCooldowns {
+				if oldestKey == "" || exp.Before(oldestTime) {
+					oldestKey, oldestTime = k, exp
+				}
+			}
+			if oldestKey != "" {
+				delete(p.proxyCooldowns, oldestKey)
+			}
+		}
+	}
+	p.proxyCooldowns[proxyURL] = until
+}
+
+func (p *Pool) isProxyCoolingLocked(proxyURL string, now time.Time) bool {
+	if proxyURL == "" || len(p.proxyCooldowns) == 0 {
+		return false
+	}
+	until, ok := p.proxyCooldowns[proxyURL]
+	if !ok {
+		return false
+	}
+	if !now.Before(until) {
+		delete(p.proxyCooldowns, proxyURL)
+		return false
+	}
+	return true
+}
+
+// IsProxyCooling reports whether proxyURL is currently parked in cooldown.
+func (p *Pool) IsProxyCooling(proxyURL string) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.isProxyCoolingLocked(strings.TrimSpace(proxyURL), time.Now())
+}
+
+func normalizeModelKey(model string) string {
+	return strings.ToLower(strings.TrimPrefix(strings.TrimSpace(model), "models/"))
+}
+
+func (p *Pool) isSlotDailyBlockedForModelLocked(slot *Slot, normModel string, now time.Time) bool {
+	if slot.DailyBlocked && now.Before(slot.ErrorCooldownUntil) {
+		return true
+	}
+	if normModel != "" && slot.ModelCooldowns != nil {
+		if mc := slot.ModelCooldowns[normModel]; mc != nil && mc.DailyBlocked && now.Before(mc.Until) {
+			return true
+		}
+	}
+	return false
+}
+
+func (p *Pool) isSlotUnavailableForModelLocked(slot *Slot, normModel string, now time.Time) bool {
+	if now.Before(p.slotCooldownUntilLocked(slot)) {
+		return true
+	}
+	if p.isProxyCoolingLocked(slot.Proxy, now) {
+		return true
+	}
+	if normModel != "" && slot.ModelCooldowns != nil {
+		if mc := slot.ModelCooldowns[normModel]; mc != nil && now.Before(mc.Until) {
+			return true
+		}
+	}
+	return false
+}
+
+func (p *Pool) clearExpiredDailyFlagLocked(slot *Slot, normModel string, now time.Time) {
+	if slot.DailyBlocked && !now.Before(slot.ErrorCooldownUntil) {
+		slot.DailyBlocked = false
+	}
+	if normModel != "" && slot.ModelCooldowns != nil {
+		if mc := slot.ModelCooldowns[normModel]; mc != nil && mc.DailyBlocked && !now.Before(mc.Until) {
+			mc.DailyBlocked = false
+		}
+	}
+}
+
 // MarkStalledCancel detaches any pinned session lease from a slot whose upstream
 // request hung awaiting headers until the client canceled, applies a brief cooldown,
 // and purges idle connections so an immediate client retry lands on a fresh key.
@@ -778,6 +1120,12 @@ func (p *Pool) MarkStalledCancel(slot *Slot, waited time.Duration) {
 // MarkSuccess clears LastError and consecutive 429 count for a slot after a successful request without
 // modifying other fields (or touching a slot already marked dead).
 func (p *Pool) MarkSuccess(slot *Slot) {
+	p.MarkSuccessForModel(slot, "")
+}
+
+// MarkSuccessForModel clears LastError and consecutive 429 counter for the slot and,
+// when model != "", for that specific model's cooldown entry as well.
+func (p *Pool) MarkSuccessForModel(slot *Slot, model string) {
 	if slot == nil {
 		return
 	}
@@ -788,6 +1136,12 @@ func (p *Pool) MarkSuccess(slot *Slot) {
 	}
 	slot.Consecutive429 = 0
 	slot.LastError = ""
+	if normModel := normalizeModelKey(model); normModel != "" && slot.ModelCooldowns != nil {
+		if mc := slot.ModelCooldowns[normModel]; mc != nil {
+			mc.Consecutive429 = 0
+			mc.LastError = ""
+		}
+	}
 }
 
 // MarkAlive resets error/cooldown/dead flags for a slot.
@@ -802,6 +1156,7 @@ func (p *Pool) MarkAlive(slot *Slot) {
 	slot.CooldownUntil = time.Time{}
 	slot.MicroCooldownUntil = time.Time{}
 	slot.ErrorCooldownUntil = time.Time{}
+	slot.ModelCooldowns = nil
 	slot.LastError = ""
 }
 
@@ -814,6 +1169,7 @@ func (p *Pool) ResetBans() int {
 	now := time.Now()
 	for _, slot := range p.slots {
 		if slot.DailyBlocked || slot.Dead || slot.Consecutive429 > 0 || slot.BanKind != "" ||
+			len(slot.ModelCooldowns) > 0 ||
 			now.Before(slot.CooldownUntil) || now.Before(slot.ErrorCooldownUntil) || now.Before(slot.MicroCooldownUntil) {
 			resetCount++
 		}
@@ -825,8 +1181,14 @@ func (p *Pool) ResetBans() int {
 		slot.CooldownUntil = time.Time{}
 		slot.MicroCooldownUntil = time.Time{}
 		slot.ErrorCooldownUntil = time.Time{}
+		slot.ModelCooldowns = nil
 		slot.LastError = ""
 	}
+	p.proxyCooldowns = make(map[string]time.Time)
+	if p.modelBreaker != nil {
+		p.modelBreaker.Reset()
+	}
+	p.notifyWaitersLocked()
 	log.Printf("[RESET BANS] Reset %d slots out of %d", resetCount, len(p.slots))
 	return resetCount
 }
@@ -878,11 +1240,36 @@ func (p *Pool) Stats() Stats {
 
 		errCooling := now.Before(s.ErrorCooldownUntil)
 		anyCooling := now.Before(p.slotCooldownUntilLocked(s))
+		var modelCoolingUntil time.Time
+		var modelDailyBlocked bool
+		var modelBanReason string
+		if len(s.ModelCooldowns) > 0 {
+			for _, mc := range s.ModelCooldowns {
+				if mc != nil && now.Before(mc.Until) {
+					if mc.Until.After(modelCoolingUntil) {
+						modelCoolingUntil = mc.Until
+						modelBanReason = mc.Reason
+					}
+					if mc.DailyBlocked {
+						modelDailyBlocked = true
+					}
+				}
+			}
+		}
+		if !errCooling && !modelCoolingUntil.IsZero() {
+			errCooling = true
+		}
+		if !modelCoolingUntil.IsZero() && !anyCooling {
+			anyCooling = true
+		}
 		var cooldownRemainingSec int
 		if anyCooling {
 			cdUntil := p.slotCooldownUntilLocked(s)
 			if s.ErrorCooldownUntil.After(cdUntil) {
 				cdUntil = s.ErrorCooldownUntil
+			}
+			if modelCoolingUntil.After(cdUntil) {
+				cdUntil = modelCoolingUntil
 			}
 			cooldownStr = cdUntil.UTC().Format(time.RFC3339)
 			rem := int(cdUntil.Sub(now).Seconds())
@@ -907,7 +1294,7 @@ func (p *Pool) Stats() Stats {
 				st.LeasedKeys++
 			}
 		case errCooling:
-			if s.DailyBlocked {
+			if s.DailyBlocked || modelDailyBlocked {
 				status = "daily_blocked"
 				st.DailyBlocked++
 			} else {
@@ -919,7 +1306,7 @@ func (p *Pool) Stats() Stats {
 			st.LeasedKeys++
 			st.LiveKeys++
 		case anyCooling:
-			if s.DailyBlocked {
+			if s.DailyBlocked || modelDailyBlocked {
 				status = "daily_blocked"
 				st.DailyBlocked++
 			} else {
@@ -938,14 +1325,17 @@ func (p *Pool) Stats() Stats {
 			if banReason == "" {
 				banReason = s.LastError
 			}
-		} else if errCooling || (anyCooling && s.DailyBlocked) {
-			if s.DailyBlocked {
+		} else if errCooling || (anyCooling && (s.DailyBlocked || modelDailyBlocked)) {
+			if s.DailyBlocked || modelDailyBlocked {
 				banKind = "daily"
 			} else {
 				banKind = "cooldown"
 			}
 			banUntil = cooldownStr
 			banReason = s.BanReason
+			if banReason == "" {
+				banReason = modelBanReason
+			}
 			if banReason == "" {
 				banReason = s.LastError
 			}

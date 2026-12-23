@@ -326,7 +326,7 @@ func (h *Handler) ServeChatCompletions(w http.ResponseWriter, r *http.Request) {
 
 	hint := extractSessionHintFromOpenAI(r.Header, reqBody)
 
-	resp, _, release, err := h.doWithRetrySession(r.Context(), model, hint, func(slot *pool.Slot) (*http.Request, error) {
+	resp, slot, release, err := h.doWithRetrySession(r.Context(), model, hint, func(slot *pool.Slot) (*http.Request, error) {
 		req, err := http.NewRequestWithContext(r.Context(), http.MethodPost, targetURL, bytes.NewReader(gemBytes))
 		if err != nil {
 			return nil, err
@@ -359,7 +359,7 @@ func (h *Handler) ServeChatCompletions(w http.ResponseWriter, r *http.Request) {
 
 	includeUsage := reqBody.StreamOptions != nil && reqBody.StreamOptions.IncludeUsage
 	if reqBody.Stream {
-		h.streamGeminiAsOpenAI(w, resp.Body, model, includeUsage)
+		h.streamGeminiAsOpenAIWithSlot(w, resp.Body, slot, model, includeUsage)
 		return
 	}
 
@@ -725,6 +725,10 @@ func (h *Handler) writeGeminiAsOpenAI(w http.ResponseWriter, body io.Reader, mod
 }
 
 func (h *Handler) streamGeminiAsOpenAI(w http.ResponseWriter, body io.Reader, model string, includeUsage bool) {
+	h.streamGeminiAsOpenAIWithSlot(w, body, nil, model, includeUsage)
+}
+
+func (h *Handler) streamGeminiAsOpenAIWithSlot(w http.ResponseWriter, body io.Reader, slot *pool.Slot, model string, includeUsage bool) {
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("Connection", "keep-alive")
@@ -735,6 +739,17 @@ func (h *Handler) streamGeminiAsOpenAI(w http.ResponseWriter, body io.Reader, mo
 		flusher.Flush()
 	}
 
+	idleTimeout := h.streamIdleTimeout()
+	src := body
+	timedOut := func() bool { return false }
+	if closer, ok := body.(io.Closer); ok {
+		var touch func()
+		var stop func()
+		touch, stop, timedOut = watchIdleStream(idleTimeout, closer)
+		defer stop()
+		src = idleTouchReader{r: body, touch: touch}
+	}
+
 	chunkID := fmt.Sprintf("chatcmpl-%d", time.Now().UnixNano())
 	created := time.Now().Unix()
 	sentRole := false
@@ -743,7 +758,7 @@ func (h *Handler) streamGeminiAsOpenAI(w http.ResponseWriter, body io.Reader, mo
 	toolCallIdx := 0
 	var lastUsage *geminiUsageMetadata
 
-	scanner := bufio.NewScanner(body)
+	scanner := bufio.NewScanner(src)
 	scanner.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
 
 	for scanner.Scan() {
@@ -754,6 +769,25 @@ func (h *Handler) streamGeminiAsOpenAI(w http.ResponseWriter, body io.Reader, mo
 		payload := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
 		if payload == "" || payload == "[DONE]" {
 			continue
+		}
+
+		if ibErr, ok := DetectInBandSSEError([]byte(payload)); ok {
+			h.applyInBandSSECooldown(slot, model, ibErr)
+			errFrame := map[string]any{
+				"error": map[string]any{
+					"message": ibErr.Message,
+					"type":    "upstream_error",
+					"code":    ibErr.Code,
+					"status":  ibErr.Status,
+				},
+			}
+			if eb, eErr := json.Marshal(errFrame); eErr == nil {
+				_, _ = fmt.Fprintf(w, "data: %s\n\n", eb)
+			}
+			if canFlush {
+				flusher.Flush()
+			}
+			return
 		}
 
 		var gemChunk geminiResponse
@@ -850,6 +884,14 @@ func (h *Handler) streamGeminiAsOpenAI(w http.ResponseWriter, body io.Reader, mo
 		if canFlush {
 			flusher.Flush()
 		}
+	}
+
+	if timedOut() {
+		h.applyStreamIdleCooldown(slot, model, idleTimeout)
+		if canFlush {
+			flusher.Flush()
+		}
+		return
 	}
 
 	if err := scanner.Err(); err != nil {

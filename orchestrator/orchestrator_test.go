@@ -715,3 +715,274 @@ func TestOrchestratorSkipsThoughtPartsAndCanonicalizesHydrogen(t *testing.T) {
 		t.Fatalf("expected thought parts to be excluded from output, got %q", got)
 	}
 }
+
+func TestModelBreakerTripsOn404And503(t *testing.T) {
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		if strings.Contains(r.URL.Path, "missing-model") {
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = io.WriteString(w, `{"error":{"code":404,"message":"model not found"}}`)
+			return
+		}
+		if strings.Contains(r.URL.Path, "flaky-503") {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = io.WriteString(w, `{"error":{"code":503,"message":"overloaded"}}`)
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, sseChunk("ok"))
+	}))
+	defer srv.Close()
+
+	keys := []string{
+		"AIzaSyBreakerKey0000001",
+		"AIzaSyBreakerKey0000002",
+		"AIzaSyBreakerKey0000003",
+		"AIzaSyBreakerKey0000004",
+	}
+	p, mgr := newTestPoolAndManager(t, keys, srv)
+
+	// 404 trips breaker immediately; subsequent run must fail fast without hitting upstream.
+	snap1, err := mgr.CreateRun(context.Background(), CreateRunRequest{
+		Wait:   true,
+		Model:  "missing-model",
+		Prompt: "ping",
+	})
+	if err != nil {
+		t.Fatalf("CreateRun missing-model: %v", err)
+	}
+	if snap1.Agents[0].Status != AgentFailed {
+		t.Fatalf("expected AgentFailed on 404, got %s", snap1.Agents[0].Status)
+	}
+	if st := p.ModelBreaker().State("missing-model"); st != pool.BreakerCooling {
+		t.Fatalf("expected breaker cooling for missing-model, got %s", st)
+	}
+	hitsAfterFirst := hits.Load()
+
+	snap2, err := mgr.CreateRun(context.Background(), CreateRunRequest{
+		Wait:   true,
+		Model:  "missing-model",
+		Prompt: "ping again",
+	})
+	if err != nil {
+		t.Fatalf("CreateRun missing-model second: %v", err)
+	}
+	if snap2.Agents[0].Status != AgentFailed || !strings.Contains(snap2.Agents[0].Error, "circuit breaker open") {
+		t.Fatalf("expected fast-fail circuit breaker error, got status=%s err=%q", snap2.Agents[0].Status, snap2.Agents[0].Error)
+	}
+	if hits.Load() != hitsAfterFirst {
+		t.Fatalf("expected no upstream hit while breaker is open, before=%d after=%d", hitsAfterFirst, hits.Load())
+	}
+
+	// 503 trips breaker after 3 distinct keys and stops retrying on the 4th key.
+	hits.Store(0)
+	snap3, err := mgr.CreateRun(context.Background(), CreateRunRequest{
+		Wait:   true,
+		Model:  "flaky-503",
+		Prompt: "ping 503",
+	})
+	if err != nil {
+		t.Fatalf("CreateRun flaky-503: %v", err)
+	}
+	if snap3.Agents[0].Status != AgentFailed {
+		t.Fatalf("expected AgentFailed on repeated 503, got %s", snap3.Agents[0].Status)
+	}
+	if st := p.ModelBreaker().State("flaky-503"); st != pool.BreakerCooling {
+		t.Fatalf("expected breaker cooling for flaky-503, got %s", st)
+	}
+	if hits.Load() != 3 {
+		t.Fatalf("expected exactly 3 upstream 503 hits before breaker opened, got %d", hits.Load())
+	}
+}
+
+func TestInBandSSEErrorRotatesAndDoesNotMarkDone(t *testing.T) {
+	key1 := "AIzaSyInBand429Key00001"
+	key2 := "AIzaSyInBandOKKey000002"
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		if r.Header.Get("x-goog-api-key") == key1 {
+			_, _ = io.WriteString(w, "data: {\"error\":{\"code\":429,\"status\":\"RESOURCE_EXHAUSTED\",\"message\":\"quota exceeded\"}}\n\n")
+			return
+		}
+		_, _ = io.WriteString(w, sseChunk("recovered-ok"))
+	}))
+	defer srv.Close()
+
+	p, mgr := newTestPoolAndManager(t, []string{key1, key2}, srv)
+	snap, err := mgr.CreateRun(context.Background(), CreateRunRequest{
+		Wait:   true,
+		Model:  "gemini-3.6-flash",
+		Prompt: "hello",
+	})
+	if err != nil {
+		t.Fatalf("CreateRun: %v", err)
+	}
+	ag := snap.Agents[0]
+	if ag.Status != AgentDone || ag.Output != "recovered-ok" {
+		t.Fatalf("expected AgentDone recovered-ok after in-band 429 rotation, got status=%s output=%q err=%q", ag.Status, ag.Output, ag.Error)
+	}
+	if ag.Attempts != 2 {
+		t.Fatalf("expected 2 attempts (in-band 429 -> rotate -> 200), got %d", ag.Attempts)
+	}
+	if got := p.Stats().Slots[0].Status; got != "cooldown" {
+		t.Fatalf("expected slot 0 in cooldown after in-band 429, got %s", got)
+	}
+}
+
+func TestStreamIdleTimeoutDefaultsAndCutsStalledStream(t *testing.T) {
+	key1 := "AIzaSyIdleKey000000001"
+	key2 := "AIzaSyIdleOKKey0000002"
+	stalled := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		if r.Header.Get("x-goog-api-key") == key1 {
+			w.(http.Flusher).Flush()
+			select {
+			case <-stalled:
+			case <-r.Context().Done():
+			}
+			return
+		}
+		_, _ = io.WriteString(w, sseChunk("idle-recovered"))
+	}))
+	defer func() {
+		close(stalled)
+		srv.Close()
+	}()
+
+	p, mgr := newTestPoolAndManager(t, []string{key1, key2}, srv)
+	if got := mgr.getStreamIdleTimeout(); got < 180*time.Second {
+		t.Fatalf("expected default streamIdleTimeout >= 180s, got %s", got)
+	}
+
+	mgr.streamIdleTimeout = 80 * time.Millisecond
+	start := time.Now()
+	snap, err := mgr.CreateRun(context.Background(), CreateRunRequest{
+		Wait:       true,
+		TimeoutSec: 5,
+		Model:      "gemini-3.6-flash",
+		Prompt:     "hang",
+	})
+	if err != nil {
+		t.Fatalf("CreateRun: %v", err)
+	}
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("expected stalled stream to abort quickly via idle timeout, took %s", elapsed)
+	}
+	ag := snap.Agents[0]
+	if ag.Status != AgentDone || ag.Output != "idle-recovered" {
+		t.Fatalf("expected AgentDone idle-recovered after idle timeout rotation, got status=%s output=%q err=%q", ag.Status, ag.Output, ag.Error)
+	}
+	if ag.Attempts != 2 {
+		t.Fatalf("expected 2 attempts (idle timeout -> rotate -> 200), got %d", ag.Attempts)
+	}
+	if got := p.Stats().Slots[0].Status; got != "cooldown" {
+		t.Fatalf("expected slot 0 in cooldown after idle timeout, got %s", got)
+	}
+}
+
+func TestSendMessageAndRetryDoNotOverwriteRunningDoneCh(t *testing.T) {
+	a2Started := make(chan struct{})
+	a2Release := make(chan struct{})
+	a1Calls := atomic.Int32{}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		w.Header().Set("Content-Type", "text/event-stream")
+		if strings.Contains(string(body), "slow-a2") {
+			select {
+			case <-a2Started:
+			default:
+				close(a2Started)
+			}
+			<-a2Release
+			_, _ = io.WriteString(w, sseChunk("a2-done"))
+			return
+		}
+		n := a1Calls.Add(1)
+		if n == 2 {
+			// Pause briefly so SendMessage/Retry overlaps with running a2.
+			time.Sleep(40 * time.Millisecond)
+		}
+		_, _ = io.WriteString(w, sseChunk(fmt.Sprintf("a1-%d", n)))
+	}))
+	defer srv.Close()
+
+	_, mgr := newTestPoolAndManager(t, []string{"AIzaSyDoneChKey000001", "AIzaSyDoneChKey000002"}, srv)
+	runSnap, err := mgr.CreateRun(context.Background(), CreateRunRequest{
+		Agents: []AgentSpec{
+			{ID: "a1", Model: "gemini-3.6-flash", Prompt: "fast-a1"},
+			{ID: "a2", Model: "gemini-3.6-flash", Prompt: "slow-a2"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("CreateRun: %v", err)
+	}
+
+	<-a2Started
+	// Wait for a1 to finish while a2 is still running.
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		snap, err := mgr.GetRun(runSnap.ID)
+		if err != nil {
+			t.Fatalf("GetRun: %v", err)
+		}
+		if snap.Agents[0].Status == AgentDone {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for a1 to finish")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	waitCh := make(chan RunSnapshot, 1)
+	go func() {
+		snap, err := mgr.WaitRun(context.Background(), runSnap.ID, 3)
+		if err != nil {
+			t.Errorf("WaitRun: %v", err)
+		}
+		waitCh <- snap
+	}()
+	time.Sleep(20 * time.Millisecond)
+
+	// SendMessage on a1 while a2 is still running MUST NOT orphan the doneCh WaitRun is blocked on.
+	if _, err := mgr.SendMessage(context.Background(), runSnap.ID, "a1", FollowUpRequest{
+		Prompt: "followup-a1",
+		Wait:   true,
+	}); err != nil {
+		t.Fatalf("SendMessage: %v", err)
+	}
+
+	// RetryAgent on a1 while a2 is still running MUST NOT orphan doneCh either.
+	if _, err := mgr.RetryAgent(context.Background(), runSnap.ID, "a1", RetryAgentRequest{
+		Wait: true,
+	}); err != nil {
+		t.Fatalf("RetryAgent: %v", err)
+	}
+
+	// WaitRun must still be waiting until a2 finishes.
+	select {
+	case premature := <-waitCh:
+		t.Fatalf("WaitRun exited prematurely while a2 was still running (status=%s)", premature.Status)
+	case <-time.After(30 * time.Millisecond):
+	}
+
+	close(a2Release)
+
+	select {
+	case final := <-waitCh:
+		if final.Status != RunDone {
+			t.Fatalf("expected RunDone from WaitRun, got %s", final.Status)
+		}
+		for _, ag := range final.Agents {
+			if ag.Status != AgentDone {
+				t.Fatalf("expected agent %s done, got %s", ag.ID, ag.Status)
+			}
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("WaitRun hung after a2 finished (r.doneCh was likely overwritten)")
+	}
+}

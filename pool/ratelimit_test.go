@@ -179,6 +179,52 @@ func TestClassify429_BackoffCap(t *testing.T) {
 	}
 }
 
+func TestIsDailyQuotaBody_NoBareDailyFalsePositive(t *testing.T) {
+	now := time.Date(2026, 12, 20, 10, 0, 0, 0, time.UTC)
+
+	falsePositives := []string{
+		`{"error":{"code":429,"message":"Please check your daily usage dashboard later"}}`,
+		`{"error":{"code":429,"message":"Too many requests; see daily docs"}}`,
+	}
+	for _, body := range falsePositives {
+		res := Classify429(nil, []byte(body), 0, now)
+		if res.Kind != RateLimitRPM {
+			t.Fatalf("expected RateLimitRPM (no false daily ban) for %s, got %v (reason=%q)", body, res.Kind, res.Reason)
+		}
+	}
+
+	// Structured QuotaFailure violation must still trigger daily ban.
+	structured := `{"error":{"code":429,"message":"Quota exceeded","details":[{"@type":"type.googleapis.com/google.rpc.QuotaFailure","violations":[{"quotaId":"GenerateRequestsPerDayPerProjectPerModel-FreeTier"}]}]}}`
+	res := Classify429(nil, []byte(structured), 0, now)
+	if res.Kind != RateLimitDaily {
+		t.Fatalf("expected RateLimitDaily for structured QuotaFailure, got %v (reason=%q)", res.Kind, res.Reason)
+	}
+}
+
+func TestApplyCooldownJitter(t *testing.T) {
+	base := 30 * time.Second
+	minWant := time.Duration(float64(base) * 0.85)
+	maxWant := time.Duration(float64(base) * 1.15)
+	seen := make(map[time.Duration]bool)
+	for i := 0; i < 40; i++ {
+		got := ApplyCooldownJitter(base)
+		if got < minWant || got > maxWant {
+			t.Fatalf("jittered duration %v out of [%v, %v]", got, minWant, maxWant)
+		}
+		seen[got] = true
+	}
+	if len(seen) < 5 {
+		t.Fatalf("expected jittered values to vary, got only %d distinct values", len(seen))
+	}
+	// Clamping respected.
+	if got := ApplyCooldownJitter(1 * time.Second); got < minRetryCooldown {
+		t.Fatalf("expected clamped >= %v, got %v", minRetryCooldown, got)
+	}
+	if got := ApplyCooldownJitter(10 * time.Minute); got > maxRetryCooldown {
+		t.Fatalf("expected clamped <= %v, got %v", maxRetryCooldown, got)
+	}
+}
+
 func TestResetBansClearsBothCooldownAndDaily(t *testing.T) {
 	p := newSessionTestPool(t, []string{"key-0-000000001", "key-1-000000002", "key-2-000000003"})
 

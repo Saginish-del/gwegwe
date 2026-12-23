@@ -89,12 +89,18 @@ func (p *Pool) SessionLeaseTTL() time.Duration {
 // For PinAllowed requests with identity, the slot remains leased to this session
 // even after the returned release function finishes the HTTP call.
 func (p *Pool) AcquireSlotForSession(ctx context.Context, hint SessionHint, excluded map[int]bool) (*Slot, func(), error) {
+	return p.AcquireSlotForSessionAndModel(ctx, hint, "", excluded)
+}
+
+// AcquireSlotForSessionAndModel acquires a slot respecting session affinity, per-model
+// cooldowns, and per-proxy health. Uses broadcast waiter channel for instant wakeup.
+func (p *Pool) AcquireSlotForSessionAndModel(ctx context.Context, hint SessionHint, model string, excluded map[int]bool) (*Slot, func(), error) {
 	if !hint.PinAllowed || !hint.HasIdentity() {
-		return p.AcquireSlot(ctx, excluded)
+		return p.AcquireSlotForModel(ctx, model, excluded)
 	}
 
-	ticker := time.NewTicker(175 * time.Millisecond)
-	defer ticker.Stop()
+	timer := time.NewTimer(175 * time.Millisecond)
+	defer timer.Stop()
 
 	lastWaitLog := time.Time{}
 
@@ -103,7 +109,8 @@ func (p *Pool) AcquireSlotForSession(ctx context.Context, hint SessionHint, excl
 			return nil, nil, err
 		}
 
-		slot, _, acquireErr := p.tryAcquireForSession(hint, excluded)
+		waitCh := p.waiterChan()
+		slot, _, acquireErr := p.tryAcquireForSessionAndModel(hint, model, excluded)
 		if slot != nil {
 			return slot, p.releaseOnce(slot), nil
 		}
@@ -117,15 +124,28 @@ func (p *Pool) AcquireSlotForSession(ctx context.Context, hint SessionHint, excl
 			lastWaitLog = time.Now()
 		}
 
+		if !timer.Stop() {
+			select {
+			case <-timer.C:
+			default:
+			}
+		}
+		timer.Reset(175 * time.Millisecond)
+
 		select {
 		case <-ctx.Done():
 			return nil, nil, ctx.Err()
-		case <-ticker.C:
+		case <-waitCh:
+		case <-timer.C:
 		}
 	}
 }
 
 func (p *Pool) tryAcquireForSession(hint SessionHint, excluded map[int]bool) (*Slot, string, error) {
+	return p.tryAcquireForSessionAndModel(hint, "", excluded)
+}
+
+func (p *Pool) tryAcquireForSessionAndModel(hint SessionHint, model string, excluded map[int]bool) (*Slot, string, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
@@ -137,6 +157,7 @@ func (p *Pool) tryAcquireForSession(hint SessionHint, excluded map[int]bool) (*S
 		return nil, "", ErrNoKeysAvailable
 	}
 
+	normModel := normalizeModelKey(model)
 	ttl := p.effectiveTTLLocked()
 	lease := p.findMatchingSessionLocked(hint, now)
 
@@ -144,7 +165,12 @@ func (p *Pool) tryAcquireForSession(hint SessionHint, excluded map[int]bool) (*S
 	if lease != nil && lease.SlotIndex >= 0 && lease.SlotIndex < n {
 		slot := p.slots[lease.SlotIndex]
 		isExcluded := excluded != nil && excluded[slot.Index]
-		errCooling := now.Before(slot.ErrorCooldownUntil)
+		errCooling := now.Before(slot.ErrorCooldownUntil) || p.isProxyCoolingLocked(slot.Proxy, now)
+		if !errCooling && normModel != "" && slot.ModelCooldowns != nil {
+			if mc := slot.ModelCooldowns[normModel]; mc != nil && now.Before(mc.Until) {
+				errCooling = true
+			}
+		}
 
 		if !slot.Dead && slot.ReservedBy == "" && !isExcluded && !errCooling {
 			if slot.InUse {
@@ -158,7 +184,7 @@ func (p *Pool) tryAcquireForSession(hint SessionHint, excluded map[int]bool) (*S
 					skip[k] = v
 				}
 				skip[slot.Index] = true
-				if other, _ := p.pickSlotForAcquireLocked(now, skip, true); other != nil {
+				if other, _ := p.pickSlotForAcquireModelLocked(model, now, skip, true); other != nil {
 					other.InUse = true
 					lease.LastUsed = now
 					lease.ExpiresAt = now.Add(ttl)
@@ -173,9 +199,7 @@ func (p *Pool) tryAcquireForSession(hint SessionHint, excluded map[int]bool) (*S
 			if now.Before(slot.MicroCooldownUntil) {
 				return nil, lease.SessionID, nil
 			}
-			if slot.DailyBlocked {
-				slot.DailyBlocked = false
-			}
+			p.clearExpiredDailyFlagLocked(slot, normModel, now)
 			slot.InUse = true
 			slot.LeaseSessionID = lease.SessionID
 			p.updateLeaseLocked(lease, hint, now, ttl)
@@ -199,7 +223,7 @@ func (p *Pool) tryAcquireForSession(hint SessionHint, excluded map[int]bool) (*S
 		p.detachLeaseFromSlotLocked(lease)
 
 		// Find a new slot for this existing session.
-		newSlot, err := p.pickSlotForAcquireLocked(now, excluded, true)
+		newSlot, err := p.pickSlotForAcquireModelLocked(model, now, excluded, true)
 		if newSlot == nil {
 			// Re-check if there are eligible live keys at all.
 			if err != nil {
@@ -221,7 +245,7 @@ func (p *Pool) tryAcquireForSession(hint SessionHint, excluded map[int]bool) (*S
 	}
 
 	// 2. New session (or previously detached session awaiting a slot).
-	slot, err := p.pickSlotForAcquireLocked(now, excluded, true)
+	slot, err := p.pickSlotForAcquireModelLocked(model, now, excluded, true)
 	if slot == nil {
 		return nil, "", err
 	}
@@ -253,16 +277,31 @@ func (p *Pool) tryAcquireForSession(hint SessionHint, excluded map[int]bool) (*S
 // Pass 1: round-robin over completely free slots (no active session lease).
 // Pass 2: if allowEvict is true, evict the oldest idle (!InUse) leased slot.
 func (p *Pool) pickSlotForAcquireLocked(now time.Time, excluded map[int]bool, allowEvict bool) (*Slot, error) {
+	return p.pickSlotForAcquireModelLocked("", now, excluded, allowEvict)
+}
+
+func (p *Pool) pickSlotForAcquireModelLocked(model string, now time.Time, excluded map[int]bool, allowEvict bool) (*Slot, error) {
 	n := len(p.slots)
 	if n == 0 {
 		return nil, ErrNoKeysAvailable
 	}
 
+	normModel := normalizeModelKey(model)
 	liveCount := 0
 	dailyBlockedCount := 0
 	eligibleCount := 0
 
-	// Pass 1: prefer slots without any active session lease.
+	// Count active in-flight requests per proxy so parallel bursts prefer idle egress IPs.
+	busyProxies := make(map[string]int)
+	for _, s := range p.slots {
+		if s.Proxy != "" && (s.InUse || s.ReservedBy != "") {
+			busyProxies[s.Proxy]++
+		}
+	}
+
+	// Pass 1: prefer slots without any active session lease and on the least-busy proxy.
+	var bestSlot *Slot
+	bestProxyLoad := 0
 	for i := 0; i < n; i++ {
 		idx := (p.nextIdx + i) % n
 		slot := p.slots[idx]
@@ -274,7 +313,7 @@ func (p *Pool) pickSlotForAcquireLocked(now time.Time, excluded map[int]bool, al
 		// "not live" made regular requests fail instantly with ErrNoKeysAvailable ("no keys
 		// configured") whenever the orchestrator held every key.
 		liveCount++
-		if slot.DailyBlocked && now.Before(slot.ErrorCooldownUntil) {
+		if p.isSlotDailyBlockedForModelLocked(slot, normModel, now) {
 			dailyBlockedCount++
 		}
 
@@ -283,7 +322,7 @@ func (p *Pool) pickSlotForAcquireLocked(now time.Time, excluded map[int]bool, al
 		}
 		eligibleCount++
 
-		if now.Before(p.slotCooldownUntilLocked(slot)) {
+		if p.isSlotUnavailableForModelLocked(slot, normModel, now) {
 			continue
 		}
 		if slot.InUse || slot.ReservedBy != "" {
@@ -293,11 +332,22 @@ func (p *Pool) pickSlotForAcquireLocked(now time.Time, excluded map[int]bool, al
 			continue
 		}
 
-		if slot.DailyBlocked {
-			slot.DailyBlocked = false
+		load := 0
+		if slot.Proxy != "" {
+			load = busyProxies[slot.Proxy]
 		}
-		p.nextIdx = (idx + 1) % n
-		return slot, nil
+		if bestSlot == nil || load < bestProxyLoad {
+			bestSlot = slot
+			bestProxyLoad = load
+			if load == 0 {
+				break
+			}
+		}
+	}
+	if bestSlot != nil {
+		p.clearExpiredDailyFlagLocked(bestSlot, normModel, now)
+		p.nextIdx = (bestSlot.Index + 1) % n
+		return bestSlot, nil
 	}
 
 	if liveCount == 0 || dailyBlockedCount == liveCount {
@@ -322,7 +372,7 @@ func (p *Pool) pickSlotForAcquireLocked(now time.Time, excluded map[int]bool, al
 		if excluded != nil && excluded[slot.Index] {
 			continue
 		}
-		if now.Before(p.slotCooldownUntilLocked(slot)) {
+		if p.isSlotUnavailableForModelLocked(slot, normModel, now) {
 			continue
 		}
 		if slot.LeaseSessionID == "" {
@@ -332,9 +382,7 @@ func (p *Pool) pickSlotForAcquireLocked(now time.Time, excluded map[int]bool, al
 		if l == nil {
 			// Stale pointer; reclaim immediately.
 			slot.LeaseSessionID = ""
-			if slot.DailyBlocked {
-				slot.DailyBlocked = false
-			}
+			p.clearExpiredDailyFlagLocked(slot, normModel, now)
 			p.nextIdx = (i + 1) % n
 			return slot, nil
 		}
@@ -349,9 +397,7 @@ func (p *Pool) pickSlotForAcquireLocked(now time.Time, excluded map[int]bool, al
 		log.Printf("[LEASE] session=%s released (evicted)", victimLease.SessionID)
 		delete(p.sessions, victimLease.SessionID)
 		victimSlot.LeaseSessionID = ""
-		if victimSlot.DailyBlocked {
-			victimSlot.DailyBlocked = false
-		}
+		p.clearExpiredDailyFlagLocked(victimSlot, normModel, now)
 		p.nextIdx = (victimSlot.Index + 1) % n
 		return victimSlot, nil
 	}

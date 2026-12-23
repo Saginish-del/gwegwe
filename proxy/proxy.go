@@ -9,9 +9,11 @@ import (
 	"io"
 	"log"
 	"math/rand/v2"
+	"net"
 	"net/http"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"gemini-router/pool"
@@ -22,7 +24,30 @@ const (
 	stalledCancelThreshold  = 3 * time.Second
 	streamingHeaderTimeout  = 60 * time.Second
 	flashRetryHeaderTimeout = 25 * time.Second
+	defaultRetryBudget      = 3 * time.Minute
+	maxRetryAttempts        = 40
 )
+
+// isDialOrProxyError reports whether err is a transport/dial/proxy failure (as opposed to
+// an upstream response-header timeout on a slow thinking request).
+func isDialOrProxyError(err error) bool {
+	if err == nil {
+		return false
+	}
+	var opErr *net.OpError
+	if errors.As(err, &opErr) && opErr.Op == "dial" {
+		return true
+	}
+	if errors.Is(err, syscall.ECONNREFUSED) || errors.Is(err, syscall.ENETUNREACH) || errors.Is(err, syscall.EHOSTUNREACH) {
+		return true
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "proxyconnect") ||
+		strings.Contains(msg, "socks") ||
+		strings.Contains(msg, "connection refused") ||
+		strings.Contains(msg, "no such host") ||
+		strings.Contains(msg, "network is unreachable")
+}
 
 // Handler routes native Gemini (/v1beta/) and OpenAI-compatible (/v1/) requests through the pool.
 type Handler struct {
@@ -30,6 +55,8 @@ type Handler struct {
 	routing routingState
 	// AttemptHeaderTimeout overrides per-attempt upstream header wait when > 0 (primarily for tests).
 	AttemptHeaderTimeout time.Duration
+	// StreamIdleTimeout overrides DefaultStreamIdleTimeout (180s) for open SSE streams when > 0.
+	StreamIdleTimeout time.Duration
 }
 
 // NewHandler creates a new proxy Handler backed by the given Pool.
@@ -112,6 +139,7 @@ func (h *Handler) doWithRetrySession(ctx context.Context, modelName string, hint
 	consecutive503 := 0
 	fallbackLevel := 0
 	attemptNum := 0
+	retryDeadline := time.Now().Add(defaultRetryBudget)
 
 	// Exponential backoff with jitter (2s to 15s) when all keys are exhausted/cooling down.
 	backoffSec := 2.0
@@ -131,12 +159,33 @@ func (h *Handler) doWithRetrySession(ctx context.Context, modelName string, hint
 		consecutive503 = 0
 	}
 
+	var (
+		cachedBaseBody    []byte
+		cachedEffort      string
+		cachedBodyRead    bool
+		cachedRewritten   map[string][]byte
+	)
+
+	mb := h.Pool.ModelBreaker()
+
 	for {
 		if err := ctx.Err(); err != nil {
 			return nil, nil, nil, err
 		}
+		if attemptNum >= maxRetryAttempts || (attemptNum > 0 && time.Now().After(retryDeadline)) {
+			return nil, nil, nil, fmt.Errorf("%w: retry budget exhausted after %d attempts", pool.ErrAllKeysExhausted, attemptNum)
+		}
 
-		slot, release, err := h.Pool.AcquireSlotForSession(ctx, hint, tried)
+		// Skip models whose circuit breaker is currently open across the router.
+		chain := FallbackChain(modelName)
+		for fallbackLevel+1 < len(chain) && !mb.Allow(chain[fallbackLevel]) {
+			log.Printf("[BREAKER] model %s is open, skipping directly to %s", chain[fallbackLevel], chain[fallbackLevel+1])
+			fallbackLevel++
+			tried = make(map[int]bool)
+		}
+
+		currentModel := ModelAtFallbackStep(modelName, fallbackLevel)
+		slot, release, err := h.Pool.AcquireSlotForSessionAndModel(ctx, hint, currentModel, tried)
 		if err != nil {
 			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) ||
 				errors.Is(err, pool.ErrNoKeysAvailable) || errors.Is(err, pool.ErrPermanentPoolExhausted) {
@@ -177,7 +226,7 @@ func (h *Handler) doWithRetrySession(ctx context.Context, modelName string, hint
 				u.RawPath = ""
 				req.URL = &u
 				if m := parseModelFromPath(newPath); m != "" {
-					activeModel = m
+					activeModel = CanonicalizeModel(m)
 				}
 			}
 		} else if req.URL != nil {
@@ -189,13 +238,26 @@ func (h *Handler) doWithRetrySession(ctx context.Context, modelName string, hint
 		log.Printf("[LEASE] Request -> Key #%d (%s)", slot.Index, activeModel)
 
 		// Re-apply thinkingConfig for the active fallback model when an effort header is set,
-		// then strip internal router headers before sending upstream to Google.
+		// caching rewritten payloads per activeModel so retries do not re-marshal large bodies.
+		// Strip internal router headers before sending upstream to Google.
 		if effort := ResolveEffortFromHeader(req.Header); effort != "" && req.Body != nil {
-			if bodyBytes, readErr := io.ReadAll(req.Body); readErr == nil {
-				_ = req.Body.Close()
-				updated := ApplyReasoningToGeminiBody(bodyBytes, activeModel, effort, fallbackLevel > 0)
-				req.Body = io.NopCloser(bytes.NewReader(updated))
-				req.ContentLength = int64(len(updated))
+			if !cachedBodyRead {
+				if bodyBytes, readErr := io.ReadAll(req.Body); readErr == nil {
+					_ = req.Body.Close()
+					cachedBaseBody = bodyBytes
+					cachedEffort = effort
+					cachedRewritten = make(map[string][]byte)
+					cachedBodyRead = true
+				}
+			}
+			if cachedBodyRead {
+				rewritten, ok := cachedRewritten[activeModel]
+				if !ok {
+					rewritten = ApplyReasoningToGeminiBody(cachedBaseBody, activeModel, cachedEffort, fallbackLevel > 0)
+					cachedRewritten[activeModel] = rewritten
+				}
+				req.Body = io.NopCloser(bytes.NewReader(rewritten))
+				req.ContentLength = int64(len(rewritten))
 			}
 		}
 		req.Header.Del("X-Reasoning-Effort")
@@ -239,7 +301,9 @@ func (h *Handler) doWithRetrySession(ctx context.Context, modelName string, hint
 			if headerTimedOut.Load() {
 				timeoutErr := fmt.Errorf("upstream header timeout after %s", attemptElapsed.Round(100*time.Millisecond))
 				log.Printf("[RETRY] Key #%d %v (%s), switching to next key...", slot.Index, timeoutErr, activeModel)
-				h.Pool.MarkNetworkError(slot, timeoutErr)
+				// Header timeout on a slow thinking request must not kill idle connections
+				// or park the proxy shared with other healthy slots.
+				h.Pool.MarkHeaderTimeout(slot, timeoutErr)
 				release()
 				tried[slot.Index] = true
 				consecutive503++
@@ -249,7 +313,11 @@ func (h *Handler) doWithRetrySession(ctx context.Context, modelName string, hint
 				continue
 			}
 			log.Printf("[RETRY] Key #%d network error: %v, switching to next key...", slot.Index, err)
-			h.Pool.MarkNetworkError(slot, err) // Apply cooldown BEFORE unlocking slot.InUse
+			if isDialOrProxyError(err) {
+				h.Pool.MarkProxyError(slot, err) // Park dead proxy + slot BEFORE unlocking slot.InUse
+			} else {
+				h.Pool.MarkNetworkError(slot, err) // Apply cooldown BEFORE unlocking slot.InUse
+			}
 			release()
 			tried[slot.Index] = true
 			consecutive503 = 0
@@ -270,7 +338,7 @@ func (h *Handler) doWithRetrySession(ctx context.Context, modelName string, hint
 			respHeader := resp.Header.Clone()
 			retryAfter := strings.TrimSpace(respHeader.Get("Retry-After"))
 			resp.Body.Close()
-			cdInfo := h.Pool.Handle429Ex(slot, respHeader, errBody)
+			cdInfo := h.Pool.Handle429ForModel(slot, activeModel, respHeader, errBody)
 			releaseAttempt()
 			snippet := strings.Join(strings.Fields(string(errBody)), " ")
 			if len(snippet) > 200 {
@@ -301,12 +369,29 @@ func (h *Handler) doWithRetrySession(ctx context.Context, modelName string, hint
 			consecutive503++
 			log.Printf("[RETRY] Key #%d returned %d, switching to next key...", slot.Index, status)
 			h.Pool.MarkShortCooldown(slot, status, string(errBody))
+			if pool.IsModelUnavailableStatus(status) {
+				mb.RecordModelFailure(activeModel, slot.Index, false)
+			}
 			releaseAttempt()
 			tried[slot.Index] = true
 			if consecutive503 >= 2 {
 				advanceFallback("503s")
 			}
 			continue
+		}
+
+		if status == http.StatusNotFound {
+			errBody, _ := io.ReadAll(io.LimitReader(resp.Body, 64*1024))
+			resp.Body.Close()
+			chain := FallbackChain(modelName)
+			if fallbackLevel+1 < len(chain) {
+				mb.RecordModelFailure(activeModel, slot.Index, pool.ShouldTripImmediate(status, errBody))
+				releaseAttempt()
+				advanceFallback("404 model unavailable")
+				continue
+			}
+			resp.Body = io.NopCloser(bytes.NewReader(errBody))
+			return resp, slot, releaseAttempt, nil
 		}
 
 		if status == http.StatusInternalServerError || status == http.StatusBadGateway ||
@@ -342,7 +427,8 @@ func (h *Handler) doWithRetrySession(ctx context.Context, modelName string, hint
 
 		// Successful response (200 OK or other 2xx)
 		if status >= 200 && status < 300 {
-			h.Pool.MarkSuccess(slot)
+			h.Pool.MarkSuccessForModel(slot, activeModel)
+			mb.RecordSuccess(activeModel)
 		}
 		return resp, slot, releaseAttempt, nil
 	}

@@ -106,13 +106,13 @@ func TestReserveSpecificSlotRespectsLeaseAndCooldowns(t *testing.T) {
 func TestHandle429RetryDelay(t *testing.T) {
 	p := newSessionTestPool(t, []string{"key-0-000000001", "key-1-000000002", "key-2-000000003", "key-3-000000004"})
 
-	// 1. Valid retryDelay ("12.5s").
+	// 1. Valid retryDelay ("12.5s") with ±15% jitter.
 	bodyWithDelay := []byte(`{"error":{"code":429,"message":"Resource exhausted","details":[{"@type":"type.googleapis.com/google.rpc.RetryInfo","retryDelay":"12.5s"}]}}`)
 	before := time.Now()
 	p.Handle429(p.slots[0], bodyWithDelay)
 	gotDur := p.slots[0].ErrorCooldownUntil.Sub(before)
-	if gotDur < 11*time.Second || gotDur > 14*time.Second {
-		t.Fatalf("expected ~12.5s cooldown from retryDelay, got %v", gotDur)
+	if gotDur < 10*time.Second || gotDur > 15*time.Second {
+		t.Fatalf("expected ~12.5s cooldown (±15%%) from retryDelay, got %v", gotDur)
 	}
 	if !strings.Contains(p.slots[0].LastError, "12.5s") {
 		t.Fatalf("expected LastError to mention 12.5s, got %q", p.slots[0].LastError)
@@ -127,22 +127,22 @@ func TestHandle429RetryDelay(t *testing.T) {
 		t.Fatalf("expected clamped ~5s cooldown, got %v", gotDur)
 	}
 
-	// 3. Above maximum clamps to 5m.
+	// 3. Above maximum clamps to 5m with ±15% jitter (capped at 5m).
 	bodyTooLong := []byte(`{"error":{"details":[{"retryDelay":"900s"}]}}`)
 	before = time.Now()
 	p.Handle429(p.slots[2], bodyTooLong)
 	gotDur = p.slots[2].ErrorCooldownUntil.Sub(before)
-	if gotDur < 4*time.Minute+55*time.Second || gotDur > 5*time.Minute+5*time.Second {
-		t.Fatalf("expected clamped ~5m cooldown, got %v", gotDur)
+	if gotDur < 4*time.Minute+14*time.Second || gotDur > 5*time.Minute+time.Second {
+		t.Fatalf("expected clamped 5m cooldown with ±15%% jitter, got %v", gotDur)
 	}
 
-	// 4. Without retryDelay falls back to exponential backoff starting at 15s.
+	// 4. Without retryDelay falls back to exponential backoff starting at 15s (±15% jitter).
 	bodyNoDelay := []byte(`{"error":{"code":429,"message":"Rate limit exceeded"}}`)
 	before = time.Now()
 	p.Handle429(p.slots[3], bodyNoDelay)
 	gotDur = p.slots[3].ErrorCooldownUntil.Sub(before)
-	if gotDur < 13*time.Second || gotDur > 17*time.Second {
-		t.Fatalf("expected fallback ~15s backoff cooldown, got %v", gotDur)
+	if gotDur < 12*time.Second || gotDur > 18*time.Second {
+		t.Fatalf("expected fallback ~15s backoff cooldown (±15%%), got %v", gotDur)
 	}
 	if p.slots[3].DailyBlocked {
 		t.Fatalf("expected non-daily 429 not to set DailyBlocked")
@@ -276,5 +276,213 @@ func TestMarkSuccessClearsLastError(t *testing.T) {
 	p.mu.Unlock()
 	if deadErr != "HTTP 403: invalid key" {
 		t.Fatalf("expected dead slot LastError to remain untouched, got %q", deadErr)
+	}
+}
+
+func TestPerKeyPerModel429CooldownIsolation(t *testing.T) {
+	p := newSessionTestPool(t, []string{"key-0-000000001"})
+	slot := p.SnapshotSlots()[0]
+
+	// 429 on gemini-helium must cool down only gemini-helium on this key.
+	info := p.Handle429ForModel(slot, "gemini-helium", nil, []byte(`{"error":{"status":"RESOURCE_EXHAUSTED"}}`))
+	if info.Daily || info.Until.IsZero() {
+		t.Fatalf("expected non-daily cooldown on gemini-helium, got %+v", info)
+	}
+
+	// Acquiring for gemini-helium must not return slot #0 immediately.
+	ctxShort, cancel := context.WithTimeout(context.Background(), 80*time.Millisecond)
+	defer cancel()
+	if s, _, err := p.AcquireSlotForModel(ctxShort, "gemini-helium", nil); s != nil || err == nil {
+		t.Fatalf("expected slot #0 unavailable for gemini-helium, got slot=%v err=%v", s, err)
+	}
+
+	// Acquiring for gemini-3.6-flash must still succeed on slot #0!
+	s, rel, err := p.AcquireSlotForModel(context.Background(), "gemini-3.6-flash", nil)
+	if err != nil || s == nil || s.Index != 0 {
+		t.Fatalf("expected slot #0 available for gemini-3.6-flash, got slot=%v err=%v", s, err)
+	}
+	rel()
+
+	// Daily quota ban on gemini-helium also keeps gemini-3.6-flash usable.
+	p.Handle429ForModel(slot, "gemini-helium", nil, []byte(`{"error":{"message":"GenerateRequestsPerDay"}}`))
+	p.mu.Lock()
+	slot.MicroCooldownUntil = time.Time{}
+	slot.CooldownUntil = time.Time{}
+	p.mu.Unlock()
+	if s, err := p.TryReserveSlotForModel("ag", "gemini-3.6-flash", nil); err != nil || s == nil {
+		t.Fatalf("expected slot #0 usable for gemini-3.6-flash despite daily ban on gemini-helium, got slot=%v err=%v", s, err)
+	} else {
+		p.ReleaseReservedSlot(s, 0)
+	}
+
+	// MarkSuccessForModel clears consecutive count only for the matching model.
+	p.MarkSuccessForModel(slot, "gemini-3.6-flash")
+	p.mu.Lock()
+	heliumMC := slot.ModelCooldowns["gemini-helium"]
+	p.mu.Unlock()
+	if heliumMC == nil || !heliumMC.DailyBlocked {
+		t.Fatalf("expected gemini-helium daily state intact after success on gemini-3.6-flash")
+	}
+}
+
+func TestPerProxyCooldownAffectsSharedProxyOnly(t *testing.T) {
+	p := newSessionTestPool(t, []string{"key-0-000000001", "key-1-000000002", "key-2-000000003"})
+	p.mu.Lock()
+	p.slots[0].Proxy = "http://dead-proxy:8080"
+	p.slots[1].Proxy = "http://dead-proxy:8080"
+	p.slots[2].Proxy = "http://healthy-proxy:8080"
+	p.mu.Unlock()
+
+	p.MarkProxyError(p.slots[0], context.DeadlineExceeded)
+	if !p.IsProxyCooling("http://dead-proxy:8080") {
+		t.Fatalf("expected dead-proxy to be in cooldown")
+	}
+	if p.IsProxyCooling("http://healthy-proxy:8080") {
+		t.Fatalf("expected healthy-proxy NOT to be in cooldown")
+	}
+
+	// Slot #1 shares dead-proxy, so acquire must skip directly to slot #2.
+	s, rel, err := p.AcquireSlotForModel(context.Background(), "gemini-3.6-flash", nil)
+	if err != nil || s == nil {
+		t.Fatalf("expected healthy slot #2, got slot=%v err=%v", s, err)
+	}
+	defer rel()
+	if s.Index != 2 {
+		t.Fatalf("expected slot #2 (healthy proxy), got slot #%d (proxy=%s)", s.Index, s.Proxy)
+	}
+
+	// MarkHeaderTimeout must NOT park the healthy proxy.
+	p.MarkHeaderTimeout(p.slots[2], context.DeadlineExceeded)
+	if p.IsProxyCooling("http://healthy-proxy:8080") {
+		t.Fatalf("expected MarkHeaderTimeout NOT to park healthy-proxy")
+	}
+}
+
+func TestReloadAndSaveAndReloadPreserveStateByKey(t *testing.T) {
+	p := newSessionTestPool(t, []string{"key-A-000000001", "key-B-000000002", "key-C-000000003"})
+
+	errCD := time.Now().Add(2 * time.Minute)
+	dailyUntil := time.Now().Add(6 * time.Hour)
+	modelUntil := time.Now().Add(90 * time.Second)
+
+	p.mu.Lock()
+	// key-A (index 0): ErrorCooldownUntil + Consecutive429 + ModelCooldowns + BanKind/LastError
+	p.slots[0].ErrorCooldownUntil = errCD
+	p.slots[0].CooldownUntil = errCD
+	p.slots[0].Consecutive429 = 3
+	p.slots[0].BanKind = "cooldown"
+	p.slots[0].BanReason = "RPM limit"
+	p.slots[0].LastError = "429 RPM"
+	p.slots[0].ModelCooldowns = map[string]*ModelCooldown{
+		"gemini-helium": {Until: modelUntil, Consecutive429: 2, Reason: "rpm"},
+	}
+
+	// key-B (index 1): DailyBlocked
+	p.slots[1].DailyBlocked = true
+	p.slots[1].ErrorCooldownUntil = dailyUntil
+	p.slots[1].CooldownUntil = dailyUntil
+	p.slots[1].BanKind = "daily"
+	p.slots[1].LastError = "daily quota"
+
+	// key-C (index 2): Dead
+	p.slots[2].Dead = true
+	p.slots[2].BanKind = "dead"
+	p.slots[2].LastError = "HTTP 403"
+
+	// Lease bound to key-A (index 0) and a lease bound to key-B (index 1)
+	p.sessions["sess-A"] = &SessionLease{
+		SessionID:  "sess-A",
+		ExplicitID: "exp-A",
+		SlotIndex:  0,
+		ExpiresAt:  time.Now().Add(10 * time.Minute),
+	}
+	p.slots[0].LeaseSessionID = "sess-A"
+	p.sessions["sess-B"] = &SessionLease{
+		SessionID:  "sess-B",
+		ExplicitID: "exp-B",
+		SlotIndex:  1,
+		ExpiresAt:  time.Now().Add(10 * time.Minute),
+	}
+	p.slots[1].LeaseSessionID = "sess-B"
+
+	// Detached session must survive reload.
+	p.sessions["sess-detached"] = &SessionLease{
+		SessionID:  "sess-detached",
+		ExplicitID: "exp-det",
+		SlotIndex:  -1,
+		ExpiresAt:  time.Now().Add(10 * time.Minute),
+	}
+	p.mu.Unlock()
+
+	// SaveAndReload: reorder keys, drop key-B, add key-D.
+	// New order: 0=key-D, 1=key-C, 2=key-A
+	if err := p.SaveAndReload("key-D-000000004\nkey-C-000000003\nkey-A-000000001\n", ""); err != nil {
+		t.Fatalf("SaveAndReload: %v", err)
+	}
+
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	if len(p.slots) != 3 {
+		t.Fatalf("expected 3 slots, got %d", len(p.slots))
+	}
+
+	// key-D at index 0 must be completely clean.
+	sD := p.slots[0]
+	if sD.Key != "key-D-000000004" || sD.Dead || sD.DailyBlocked || sD.Consecutive429 != 0 || !sD.ErrorCooldownUntil.IsZero() || sD.LeaseSessionID != "" {
+		t.Fatalf("expected clean slot for new key-D at idx 0, got %+v", sD)
+	}
+
+	// key-C moved from index 2 -> 1, must stay Dead.
+	sC := p.slots[1]
+	if sC.Key != "key-C-000000003" || !sC.Dead || sC.BanKind != "dead" || sC.LastError != "HTTP 403" {
+		t.Fatalf("expected key-C dead state preserved at idx 1, got %+v", sC)
+	}
+
+	// key-A moved from index 0 -> 2, must keep ErrorCooldownUntil, Consecutive429, ModelCooldowns, LeaseSessionID.
+	sA := p.slots[2]
+	if sA.Key != "key-A-000000001" {
+		t.Fatalf("expected key-A at idx 2, got %q", sA.Key)
+	}
+	if !sA.ErrorCooldownUntil.Equal(errCD) || sA.Consecutive429 != 3 || sA.LastError != "429 RPM" {
+		t.Fatalf("expected key-A cooldown state preserved, got errCD=%v consec=%d err=%q", sA.ErrorCooldownUntil, sA.Consecutive429, sA.LastError)
+	}
+	if mc := sA.ModelCooldowns["gemini-helium"]; mc == nil || mc.Consecutive429 != 2 || !mc.Until.Equal(modelUntil) {
+		t.Fatalf("expected key-A ModelCooldowns preserved, got %+v", sA.ModelCooldowns)
+	}
+	if sA.LeaseSessionID != "sess-A" || p.sessions["sess-A"] == nil || p.sessions["sess-A"].SlotIndex != 2 {
+		t.Fatalf("expected sess-A remapped to slot idx 2, got slotLease=%q session=%+v", sA.LeaseSessionID, p.sessions["sess-A"])
+	}
+
+	// Removed key-B's session must be deleted; detached session must remain.
+	if p.sessions["sess-B"] != nil {
+		t.Fatalf("expected sess-B for removed key-B to be deleted")
+	}
+	if p.sessions["sess-detached"] == nil || p.sessions["sess-detached"].SlotIndex != -1 {
+		t.Fatalf("expected detached session to be preserved, got %+v", p.sessions["sess-detached"])
+	}
+
+	// Reload (from disk) with same keys reversed in memory check: write DailyBlocked onto key-D, then Reload.
+	p.slots[0].DailyBlocked = true
+	p.slots[0].ErrorCooldownUntil = dailyUntil
+	p.slots[0].CooldownUntil = dailyUntil
+	p.slots[0].Consecutive429 = 5
+	p.slots[0].Dead = false
+	p.mu.Unlock()
+
+	if err := p.Reload(); err != nil {
+		p.mu.Lock()
+		t.Fatalf("Reload: %v", err)
+	}
+
+	p.mu.Lock()
+	if !p.slots[0].DailyBlocked || !p.slots[0].ErrorCooldownUntil.Equal(dailyUntil) || p.slots[0].Consecutive429 != 5 {
+		t.Fatalf("expected Reload to preserve DailyBlocked/ErrorCooldownUntil/Consecutive429 for key-D, got %+v", p.slots[0])
+	}
+	if !p.slots[1].Dead {
+		t.Fatalf("expected Reload to preserve Dead for key-C")
+	}
+	if p.slots[2].LeaseSessionID != "sess-A" || p.sessions["sess-A"].SlotIndex != 2 {
+		t.Fatalf("expected Reload to preserve SessionLease for key-A")
 	}
 }
